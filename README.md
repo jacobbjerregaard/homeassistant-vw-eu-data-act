@@ -1,4 +1,4 @@
-[![hacs_badge](https://img.shields.io/badge/HACS-Custom-41BDF5.svg?style=for-the-badge)](https://github.com/hacs/integration)
+[![hacs_badge](https://img.shields.io/badge/HACS-Default-41BDF5.svg?style=for-the-badge)](https://github.com/hacs/integration)
 
 [![CodeQL](https://github.com/jacobbjerregaard/homeassistant-vw-eu-data-act/actions/workflows/codeql.yml/badge.svg)](https://github.com/jacobbjerregaard/homeassistant-vw-eu-data-act/actions/workflows/codeql.yml)
 [![Ruff](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/astral-sh/ruff/main/assets/badge/v2.json)](https://github.com/astral-sh/ruff)
@@ -34,11 +34,13 @@ cannot create the data request for you.
 
 ### HACS
 
-1. In HACS, choose **Integrations -> ⋮ -> Custom repositories**.
-2. Add `https://github.com/jacobbjerregaard/homeassistant-vw-eu-data-act`
-   with category **Integration**.
-3. Install **VW Group EU Data Act**, then restart Home Assistant.
-4. Go to **Settings -> Devices & services -> Add integration** and search for
+The integration is in the HACS default store.
+
+[![Open your Home Assistant instance and open this repository in HACS.](https://my.home-assistant.io/badges/hacs_repository.svg)](https://my.home-assistant.io/redirect/hacs_repository/?owner=jacobbjerregaard&repository=homeassistant-vw-eu-data-act&category=integration)
+
+1. In HACS, search for **VW Group EU Data Act** (or use the button above).
+2. Install it, then restart Home Assistant.
+3. Go to **Settings -> Devices & services -> Add integration** and search for
    **VW Group EU Data Act**.
 
 ### Manual
