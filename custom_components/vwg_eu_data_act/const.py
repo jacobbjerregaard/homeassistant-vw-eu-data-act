@@ -34,6 +34,11 @@ UPDATE_INTERVAL = timedelta(minutes=5)
 #: would make every sensor flicker.
 MAX_TRANSIENT_FAILURES = 3
 
+#: After the portal answers 429 (too many requests), it is left alone this
+#: long. Every vehicle, and every app signed in to the account, checks the
+#: portal on its own, so their requests add up.
+RATE_LIMIT_PAUSE = timedelta(minutes=15)
+
 #: How many of the newest datasets are merged when there is no state yet, at
 #: start-up. A parked vehicle delivers reduced datasets, so the newest one
 #: alone would leave most sensors unknown until the vehicle wakes up.

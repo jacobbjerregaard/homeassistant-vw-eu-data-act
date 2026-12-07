@@ -7,6 +7,11 @@ JavaScript object on the page::
     window._IDK = { templateModel: { hmac: ..., relayState: ... },
                     csrf_token: '...' }
 
+Some brands' clients (SEAT and CUPRA, as of December 2026) are sent to the
+identity provider's newer Auth0 pages under ``/u/login`` instead. There the
+form is plain HTML: a hidden ``state``, ``username`` and ``password``, posted
+back to the page's own URL.
+
 Nothing here does I/O, so the fragile part of the login can be tested against
 captured pages.
 """
@@ -18,6 +23,8 @@ import re
 from dataclasses import dataclass, field
 from html.parser import HTMLParser
 from typing import Any
+
+from .exception import EudaActionRequiredError, EudaAuthError, EudaError
 
 _CSRF_RE = re.compile(r"csrf_token\s*[:=]\s*['\"]([^'\"]+)['\"]")
 
@@ -125,3 +132,73 @@ def login_error(html: str) -> str | None:
     if isinstance(error, dict):
         return error.get("text") or error.get("errorCode") or str(error)
     return str(error) if error else None
+
+
+class _UniversalLoginParser(HTMLParser):
+    """Find the error and the CAPTCHA an Auth0 sign-in page shows.
+
+    The page's scripts mention both even when neither is shown, so only
+    rendered elements count.
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.captcha = False
+        self.error_code: str | None = None
+        self._error_tag: str | None = None
+        self._depth = 0
+        self._text: list[str] = []
+
+    @property
+    def error_text(self) -> str:
+        """The error element's text, with whitespace collapsed."""
+        return " ".join("".join(self._text).split())
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        values = dict(attrs)
+        if tag == "div" and "data-captcha-sitekey" in values:
+            self.captcha = True
+        if self._depth:
+            self._depth += tag == self._error_tag
+        elif self.error_code is None and (code := values.get("data-error-code")):
+            self.error_code = code.lower()
+            self._error_tag = tag
+            self._depth = 1
+
+    def handle_endtag(self, tag: str) -> None:
+        if self._depth and tag == self._error_tag:
+            self._depth -= 1
+
+    def handle_data(self, data: str) -> None:
+        if self._depth:
+            self._text.append(data)
+
+
+def parse_universal_login_problem(html: str) -> EudaError | None:
+    """Return what stops a sign-in at an Auth0 page, as the error to raise.
+
+    Auth0 marks its message with a ``data-error-code`` attribute, such as
+    ``wrong-credentials``. Only codes about the credentials become an
+    :class:`EudaAuthError`.
+    """
+    parser = _UniversalLoginParser()
+    parser.feed(html)
+    if code := parser.error_code:
+        described = f"{parser.error_text} ({code})" if parser.error_text else code
+        if any(part in code for part in ("captcha", "blocked", "too-many", "breached")):
+            return EudaActionRequiredError(
+                "The identity provider wants something done before signing in "
+                f"({described}); sign in once in a browser"
+            )
+        if (
+            "wrong" in code
+            or "user-does-not-exist" in code
+            or code.startswith(("invalid-email", "invalid-password"))
+        ):
+            return EudaAuthError(f"Sign-in rejected: {described}")
+        return EudaError(f"The identity provider reported an error: {described}")
+    if parser.captcha:
+        return EudaActionRequiredError(
+            "The identity provider asks for a CAPTCHA; sign in once in a browser"
+        )
+    return None

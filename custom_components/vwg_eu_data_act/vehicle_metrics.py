@@ -22,7 +22,14 @@ from homeassistant.helpers.storage import Store
 from homeassistant.util import dt as dt_util
 
 from .api.dataset import Dataset, DatasetFile
-from .api.metrics import Observation, Summary, VehicleMetrics, summarize
+from .api.metrics import (
+    Observation,
+    Summary,
+    VehicleMetrics,
+    is_charging,
+    is_plugged_in,
+    summarize,
+)
 from .const import DOMAIN
 from .descriptions import SENSORS, read_value
 
@@ -51,6 +58,11 @@ def observation_from(file: DatasetFile, dataset: Dataset) -> Observation | None:
             return None
         return value * _KM_PER_MILE if unit == "mi" else float(value)
 
+    def read_text(key: str) -> str | None:
+        value, _unit = read_value(_DESCRIPTIONS[key], dataset)
+        return value if isinstance(value, str) else None
+
+    charging_state = read_text("charging_state")
     charge_type = None
     for name in ("charging_state_report.charge_type", "charge_type"):
         raw = dataset.value(name)
@@ -66,6 +78,8 @@ def observation_from(file: DatasetFile, dataset: Dataset) -> Observation | None:
         charge_power=read("charging_power"),
         charge_type=charge_type,
         temperature=read("outside_temperature"),
+        charging=is_charging(charging_state),
+        plugged_in=is_plugged_in(read_text("plug_state"), charging_state),
     )
     if (
         observation.soc is None

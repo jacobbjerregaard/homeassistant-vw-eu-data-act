@@ -17,7 +17,15 @@ from euda_api.exception import (
     EudaNoDataError,
 )
 
-from tests.test_login import EMAIL_PAGE, PASSWORD_PAGE
+from tests.test_login import (
+    AUTH0_CAPTCHA_PAGE,
+    AUTH0_EMAIL_PAGE,
+    AUTH0_PAGE,
+    AUTH0_PASSWORD_PAGE,
+    AUTH0_WRONG_PASSWORD_PAGE,
+    EMAIL_PAGE,
+    PASSWORD_PAGE,
+)
 
 VIN = "WVWZZZE1ZTEST0001"
 SIGNIN_URL = "https://identity.vwgroup.io/signin-service/v1/abc@apps/login"
@@ -388,3 +396,158 @@ async def test_which_errors_are_transient():
 
     assert EudaError("x", status=429).is_transient
     assert not EudaError("x", status=404).is_transient
+
+
+# -- expired sessions --------------------------------------------------------
+
+
+def _sign_ins(session):
+    return sum("oidc/v1/authorize" in call[1] for call in session.calls)
+
+
+async def test_session_redirected_to_the_sign_in_page_signs_in_again():
+    session = logged_in_session()
+    session.add(
+        "metadata/partial",
+        json_response({"Identifier": "req-1"}),
+        FakeResponse(body="<html>Sign in</html>", url=SIGNIN_URL),
+        json_response({"Identifier": "req-1"}),
+    )
+    session.add(f"{BASE_URL}/", FakeResponse())
+    client = make_client(session)
+    await client.get_request_identifier(VIN)
+    assert _sign_ins(session) == 1
+    assert await client.get_request_identifier(VIN) == "req-1"
+    assert _sign_ins(session) == 2
+
+
+async def test_listing_that_is_not_json_signs_in_again():
+    session = logged_in_session()
+    session.add(
+        "/list",
+        FakeResponse(body="<!DOCTYPE html><html></html>"),
+        json_response([{"name": "a.zip"}]),
+    )
+    session.add(f"{BASE_URL}/", FakeResponse())
+    files = await make_client(session).list_datasets(VIN, "req-1")
+    assert [file.name for file in files] == ["a.zip"]
+    assert _sign_ins(session) == 2
+
+
+async def test_download_that_is_not_a_zip_signs_in_again():
+    session = logged_in_session()
+    session.add(
+        "/download",
+        FakeResponse(body="<html></html>"),
+        FakeResponse(body=zipped({"vin": VIN, "Data": []})),
+    )
+    session.add(f"{BASE_URL}/", FakeResponse())
+    dataset = await make_client(session).download_dataset(
+        VIN, "req-1", DatasetFile("a.zip", None)
+    )
+    assert dataset.vin == VIN
+    assert _sign_ins(session) == 2
+
+
+async def test_still_on_the_sign_in_page_after_signing_in_is_transient():
+    session = logged_in_session()
+    session.add("metadata/partial", FakeResponse(body="<html/>", url=SIGNIN_URL))
+    session.add(f"{BASE_URL}/", FakeResponse())
+    with pytest.raises(EudaError, match="sign-in page") as info:
+        await make_client(session).get_request_identifier(VIN)
+    assert info.value.is_transient
+    assert _sign_ins(session) == 2
+
+
+# -- Auth0 sign-in (SEAT and CUPRA) ------------------------------------------
+
+AUTH0_URL = "https://identity.vwgroup.io/u/login?state=state-1"
+HOME_URL = f"{BASE_URL}/de/en/home.html"
+
+
+def _auth0_session(*answers, page=AUTH0_PAGE, url=AUTH0_URL):
+    session = FakeSession()
+    session.add("oidc/v1/authorize", FakeResponse(body=page, url=url))
+    session.add("/u/login", *(answers or [FakeResponse(url=HOME_URL)]))
+    session.add(f"{BASE_URL}/", FakeResponse())
+    return session
+
+
+def _seat_client(session):
+    return EudaClient(session, BRANDS["seat"], " owner@example.com ", "secret")
+
+
+def _posts(session):
+    return [call for call in session.calls if call[0] == "POST"]
+
+
+async def test_auth0_posts_both_fields_to_the_page():
+    session = _auth0_session()
+    await _seat_client(session).login()
+    ((_method, url, kwargs),) = _posts(session)
+    assert url == AUTH0_URL
+    assert kwargs["data"] == {
+        "state": "state-1",
+        "username": "owner@example.com",
+        "password": "secret",
+        "action": "default",
+    }
+
+
+async def test_auth0_with_a_separate_password_step():
+    session = _auth0_session(
+        FakeResponse(
+            body=AUTH0_PASSWORD_PAGE,
+            url="https://identity.vwgroup.io/u/login/password?state=state-1",
+        ),
+        FakeResponse(url=HOME_URL),
+        page=AUTH0_EMAIL_PAGE,
+        url="https://identity.vwgroup.io/u/login/identifier?state=state-1",
+    )
+    await _seat_client(session).login()
+    first, second = (call[2]["data"] for call in _posts(session))
+    assert first["username"] == "owner@example.com"
+    assert "password" not in first
+    assert second["password"] == "secret"
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        FakeResponse(status=400, body=AUTH0_WRONG_PASSWORD_PAGE, url=AUTH0_URL),
+        # The form again, without a reason.
+        FakeResponse(body=AUTH0_PAGE, url=AUTH0_URL),
+    ],
+)
+async def test_auth0_wrong_password_is_tried_once(answer):
+    session = _auth0_session(answer)
+    with pytest.raises(EudaAuthError):
+        await _seat_client(session).login()
+    assert len(_posts(session)) == 1
+
+
+async def test_auth0_captcha_needs_a_browser_and_sends_nothing():
+    session = _auth0_session(page=AUTH0_CAPTCHA_PAGE)
+    with pytest.raises(EudaActionRequiredError):
+        await _seat_client(session).login()
+    assert not _posts(session)
+
+
+async def test_auth0_consent_needs_a_browser():
+    session = _auth0_session(
+        FakeResponse(url="https://identity.vwgroup.io/u/consent?state=secret-token")
+    )
+    with pytest.raises(EudaActionRequiredError) as info:
+        await _seat_client(session).login()
+    assert "secret-token" not in str(info.value)
+
+
+@pytest.mark.parametrize(
+    "target", ["https://attacker.example/collect", "http://identity.vwgroup.io/u/login"]
+)
+async def test_auth0_credentials_only_go_encrypted_to_the_identity_provider(target):
+    page = AUTH0_PAGE.replace('method="POST"', f'method="POST" action="{target}"')
+    session = _auth0_session(page=page)
+    with pytest.raises(EudaError, match="Refusing"):
+        await _seat_client(session).login()
+    assert not _posts(session)

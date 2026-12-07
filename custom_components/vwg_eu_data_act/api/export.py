@@ -31,6 +31,9 @@ from .metrics import Observation
 
 _CHUNK = 1 << 20
 _VIN_RE = re.compile(r'"vin"\s*:\s*"([A-Za-z0-9]{17})"')
+#: A real export's header holds a few short fields. A file without the ``Data``
+#: key this far in is not an export, so it is not read to the end.
+_MAX_HEADER = 1 << 20
 _WHITESPACE = " \t\r\n"
 
 
@@ -75,10 +78,22 @@ _OBSERVED = {
     "chargePowerInKW": "charge_power",
     "temperatureOutsideVehicle": "temperature",
     "chargeType": "charge_type",
+    "plugConnectionState": "plugged_in",
+    "chargingState": "charging",
 }
 #: In this order when readings share a timestamp: the state of charge before
-#: the charging power, so a session starting then knows its starting charge.
-_KINDS = ("soc", "odometer", "temperature", "charge_type", "charge_power")
+#: the charging power, so a session starting then knows its starting charge,
+#: and the charging state after it, so a power reading is judged by what the
+#: vehicle said before.
+_KINDS = (
+    "soc",
+    "odometer",
+    "temperature",
+    "charge_type",
+    "charge_power",
+    "plugged_in",
+    "charging",
+)
 
 
 @dataclass(slots=True)
@@ -220,6 +235,11 @@ def _observe(observed: list[tuple[float, int, Any]], kind: str, item: dict) -> N
         value = str(raw).upper()
         if value not in ("AC", "DC"):
             return
+    # Exports spell states both ways: CHARGING and charging.
+    elif kind == "charging":
+        value = str(raw).upper() == "CHARGING"
+    elif kind == "plugged_in":
+        value = str(raw).upper() == "CONNECTED"
     else:
         try:
             value = float(raw)
@@ -260,7 +280,7 @@ def _iter_entries(
     decoder = json.JSONDecoder()
     buffer = ""
     while (start := buffer.find('"Data"')) == -1:
-        chunk = stream.read(_CHUNK)
+        chunk = stream.read(_CHUNK) if len(buffer) < _MAX_HEADER else ""
         if not chunk:
             raise EudaError("The file is not an export: it has no Data array")
         buffer += chunk

@@ -4,7 +4,13 @@ from datetime import UTC, datetime, timedelta
 from zoneinfo import ZoneInfo
 
 import pytest
-from euda_api.metrics import Observation, VehicleMetrics, summarize
+from euda_api.metrics import (
+    Observation,
+    VehicleMetrics,
+    is_charging,
+    is_plugged_in,
+    summarize,
+)
 
 START = datetime(2026, 1, 12, 7, 0, tzinfo=UTC)  # a Monday, in ISO week 3
 
@@ -141,6 +147,37 @@ def test_unseen_charge_between_sparse_readings():
 
     assert tracker.sessions == 2
     assert tracker.charged_kwh == pytest.approx(KWH + 0.30 * CAPACITY, abs=0.05)
+    # It is the last charge.
+    session = tracker.last_session
+    assert session["start"] == at(2000).isoformat()
+    assert session["end"] == at(3000).isoformat()
+    assert session["energy"] == pytest.approx(0.30 * CAPACITY, abs=0.05)
+    assert (session["soc_start"], session["soc_end"]) == (40, 70)
+    assert session["peak_power"] is None
+
+
+def test_unseen_charge_over_several_readings_is_one_session():
+    tracker = VehicleMetrics()
+    charge(tracker, 0, 50, 80)
+    for minute, soc in (
+        (2000, 25),
+        (2060, 40),
+        (2120, 42),
+        (2180, 65),
+        (2240, 80),
+        (2300, 80),
+    ):
+        tracker.add(Observation(at(minute), soc=soc))
+        tracker = VehicleMetrics.from_dict(tracker.to_dict())  # A restart.
+
+    assert tracker.sessions == 2
+    session = tracker.last_session
+    assert session["start"] == at(2000).isoformat()
+    assert session["end"] == at(2240).isoformat()
+    assert (session["soc_start"], session["soc_end"]) == (25, 80)
+    assert session["energy"] == pytest.approx(0.55 * CAPACITY, abs=0.05)
+    # The rise from 40 to 42 is charge, not negative use.
+    assert tracker.used_kwh == pytest.approx(0.55 * CAPACITY, abs=0.05)
 
 
 def test_charge_settling_after_a_session_is_not_regenerated_energy():
@@ -227,3 +264,168 @@ def test_capacity_trend_needs_enough_sessions():
     charge(tracker, 40 * 1440 + 10, 50, 80)
     # January has three estimates; February only one, so it is left out.
     assert summarize(tracker).capacity_by_month == {"2026-01": round(CAPACITY, 1)}
+
+
+# -- patterns from a real ID.7 export ----------------------------------------
+
+
+def bursts(charging, apart=50):
+    """Charge steadily, but report in bursts far apart."""
+    tracker = VehicleMetrics()
+    tracker.add(Observation(at(0), soc=30))
+    for burst in range(3):
+        for minute in (0, 2, 4):
+            tracker.add(
+                Observation(
+                    at(burst * apart + minute), charge_power=9.0, charging=charging
+                )
+            )
+    end = 3 * apart + 10
+    tracker.add(
+        Observation(at(end), soc=50, charge_power=0.0, charging=charging and False)
+    )
+    tracker.add(Observation(at(end + 140), soc=50))
+    return tracker
+
+
+def test_bursts_while_the_vehicle_says_charging_are_one_session():
+    tracker = bursts(True)
+    assert tracker.sessions == 1
+    # 9 kW from the first report to the last at 9 kW, gaps included.
+    assert tracker.charged_kwh == pytest.approx(9 * 104 / 60)
+
+    # Without the vehicle's word, the gaps end the session.
+    without = bursts(None)
+    assert without.sessions == 3
+    assert without.charged_kwh == pytest.approx(3 * 9 * 4 / 60)
+
+
+def test_an_outage_is_not_charged_through():
+    tracker = bursts(True, apart=24 * 60)
+    assert tracker.charged_kwh == pytest.approx(3 * 9 * 4 / 60)
+
+
+def test_a_drop_reported_before_the_odometer_is_driving():
+    tracker = VehicleMetrics()
+    charge(tracker, 0, 50, 80)
+    tracker.add(Observation(at(400), soc=80, odometer=1000))
+    tracker.add(Observation(at(460), soc=70))
+    assert tracker.parked_kwh == pytest.approx(0.1 * CAPACITY, abs=0.01)
+
+    # The trip's odometer report arrives five minutes after the drop.
+    tracker = VehicleMetrics.from_dict(tracker.to_dict())
+    tracker.add(Observation(at(465), odometer=1050))
+    assert tracker.parked_kwh == pytest.approx(0)
+    assert tracker.used_kwh == pytest.approx(0.1 * CAPACITY, abs=0.01)
+    assert tracker.months["2026-01"]["drive"] == 10
+    assert tracker.months["2026-01"]["parked"] == 0
+    assert tracker.bands["0_to_10"]["drive"] == 10
+
+    # 40 minutes after a drop it is a new trip; the drop stays parked.
+    tracker.add(Observation(at(470), soc=70))
+    tracker.add(Observation(at(600), soc=68))
+    tracker.add(Observation(at(640), odometer=1060))
+    assert tracker.parked_kwh == pytest.approx(0.02 * CAPACITY, abs=0.01)
+
+
+def test_a_late_odometer_before_the_capacity_is_known():
+    tracker = VehicleMetrics()
+    tracker.add(Observation(at(0), soc=80, odometer=1000))
+    tracker.add(Observation(at(60), soc=70))
+    tracker.add(Observation(at(65), odometer=1050))
+    charge(tracker, 200, 70, 100)
+    assert tracker.parked_kwh == 0
+    assert tracker.used_kwh == pytest.approx(0.1 * CAPACITY, abs=0.01)
+
+
+def test_a_drop_while_plugged_in_is_consumption_but_not_parked_use():
+    tracker = VehicleMetrics()
+    charge(tracker, 0, 50, 80)
+    tracker.add(Observation(at(400), soc=80, plugged_in=True))
+    tracker.add(Observation(at(500), soc=76))
+    assert tracker.parked_kwh == 0
+    assert tracker.used_kwh == pytest.approx(0.04 * CAPACITY, abs=0.01)
+
+
+def test_slow_and_dc_sessions_only_count_without_better_ones():
+    tracker = VehicleMetrics()
+    charge(tracker, 0, 50, 80, power=3.0, minutes=480)
+    charge(tracker, 1440, 10, 80, power=150.0, minutes=20)
+    assert tracker.capacity_estimates == []
+    # All there is, as for a plug-in hybrid: better than no figures.
+    assert tracker.own_capacity is not None
+    assert summarize(tracker).capacity == tracker.own_capacity
+
+    charge(tracker, 2880, 50, 80)
+    assert tracker.own_capacity == round(CAPACITY, 1)
+    assert summarize(tracker).capacity == round(CAPACITY, 1)
+
+
+def test_capacity_is_the_median_of_the_last_six_months():
+    tracker = VehicleMetrics()
+    charge(tracker, 0, 50, 80)
+    # 200 days later, the same energy for 20 points: a larger estimate.
+    charge(tracker, 200 * 1440, 60, 80)
+    assert len(tracker.capacity_estimates) == 2
+    assert tracker.own_capacity == round(KWH / 20 * 100, 1)
+    assert summarize(tracker).capacity == tracker.own_capacity
+
+
+def test_state_stored_by_version_0_3_still_loads():
+    tracker = VehicleMetrics()
+    tracker.add(Observation(at(0), soc=50))
+    for minute in range(0, 121, 5):
+        tracker.add(Observation(at(minute), charge_power=11.0))
+    tracker.add(Observation(at(155), temperature=5.0))  # Settling.
+    stored = tracker.to_dict()
+    for key in ("car_charging", "plugged_in", "parked_drops", "rough_estimates"):
+        del stored[key]
+    for key in ("hours", "dc"):
+        del stored["settling"][key]
+
+    restored = VehicleMetrics.from_dict(stored)
+    restored.add(Observation(at(160), soc=80))
+    assert restored.own_capacity == pytest.approx(22 / 30 * 100, abs=0.05)
+
+
+@pytest.mark.parametrize(
+    ("state", "charging"),
+    [
+        ("charge_state_charging", True),
+        ("charge_state_charging_hv_battery", True),
+        ("charge_state_conservation_charging", True),
+        ("charge_state_ready_for_charging", False),
+        ("charge_state_not_ready_for_charging", False),
+        ("charge_state_discharging", False),
+        (
+            "charge_state_charge_purpose_reached_and_not_conservation_charging",
+            False,
+        ),
+        ("charge_state_charging_error", False),
+        ("charging", True),
+        ("conservationcharging", True),
+        ("completed", False),
+        (None, None),
+    ],
+)
+def test_states_that_mean_charging(state, charging):
+    assert is_charging(state) is charging
+
+
+@pytest.mark.parametrize(
+    ("plug", "state", "plugged_in"),
+    [
+        ("connected", None, True),
+        ("disconnected", "charging", False),
+        (None, "charge_state_ready_for_charging", True),
+        (None, "charge_state_not_ready_for_charging", None),
+        (
+            None,
+            "charge_state_charge_purpose_reached_and_not_conservation_charging",
+            True,
+        ),
+        (None, None, None),
+    ],
+)
+def test_plugged_in(plug, state, plugged_in):
+    assert is_plugged_in(plug, state) is plugged_in

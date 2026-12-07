@@ -14,6 +14,7 @@ import json
 import logging
 import uuid
 import zipfile
+from dataclasses import dataclass
 from typing import Any
 from urllib.parse import urlencode, urljoin, urlparse
 
@@ -27,11 +28,20 @@ from .exception import (
     EudaError,
     EudaNoDataError,
 )
-from .login import LoginForm, login_error, parse_login_form
+from .login import (
+    LoginForm,
+    login_error,
+    parse_login_form,
+    parse_universal_login_problem,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
-BASE_URL = "https://eu-data-act.drivesomethinggreater.com"
+#: In December 2026 the portal moved here from
+#: eu-data-act.drivesomethinggreater.com. The old host only answers with HTTP
+#: 301, and maps ``/proxy_api/...`` paths to pages that do not exist, so it
+#: cannot be used even by following its redirects.
+BASE_URL = "https://eu-data-act.vwgroup-datahub.com"
 IDENTITY_HOST = "identity.vwgroup.io"
 IDENTITY_AUTHORIZE_URL = f"https://{IDENTITY_HOST}/oidc/v1/authorize"
 
@@ -44,10 +54,12 @@ _DOWNLOAD_PATH = (
 )
 
 #: The portal's servlets behave differently for clients that do not look like
-#: a browser, so the whole flow presents itself as one.
+#: a browser, so the whole flow presents itself as one: Safari on a Mac. In
+#: October 2026 the portal's firewall started answering HTTP 406 to the Chrome
+#: 148 string used before, which failed every sign-in.
 USER_AGENT = (
-    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
-    "(KHTML, like Gecko) Chrome/148.0.0.0 Safari/537.36"
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 "
+    "(KHTML, like Gecko) Version/26.0 Safari/605.1.15"
 )
 
 #: Statuses the identity provider answers with for reasons that have nothing
@@ -58,7 +70,20 @@ _TRANSIENT_LOGIN_STATUSES = frozenset({404, 429})
 #: correct credentials, such as updated terms of use to accept.
 _ACTION_REQUIRED_MARKERS = ("terms", "consent", "legal", "marketing")
 
+#: The most forms an Auth0 sign-in is followed through: e-mail, password, and
+#: one to spare.
+_UNIVERSAL_LOGIN_STEPS = 3
+
 _TIMEOUT = aiohttp.ClientTimeout(total=60)
+
+
+@dataclass(frozen=True, slots=True)
+class _Page:
+    """A page the sign-in arrived at, after any redirects."""
+
+    url: str
+    html: str
+    status: int
 
 
 class EudaClient:
@@ -74,7 +99,8 @@ class EudaClient:
         """Store the session and credentials; nothing is sent until needed."""
         self._session = session
         self._brand = brand
-        self._email = email
+        # Autofill can add a trailing space, which the sign-in rejects.
+        self._email = email.strip()
         self._password = password
         self._logged_in = False
 
@@ -107,7 +133,15 @@ class EudaClient:
         async with self._get(self.authorize_url()) as resp:
             signin_url = str(resp.url)
             signin_html = await resp.text()
-            _raise_for_login_status(resp.status, "sign-in page")
+            signin_status = resp.status
+        _raise_for_login_status(signin_status, "sign-in page")
+
+        if is_universal_login(signin_url):
+            page = await self._universal_login(
+                _Page(signin_url, signin_html, signin_status)
+            )
+            _check_landing(page.url, page.html, page.status)
+            return
 
         form = parse_login_form(signin_html)
         if not form.is_complete:
@@ -145,6 +179,53 @@ class EudaClient:
             status = resp.status
         _raise_for_login_status(status, "password step")
         _check_landing(landing, landing_html, status)
+
+    async def _universal_login(self, page: _Page) -> _Page:
+        """Sign in on the identity provider's Auth0 pages (``/u/login``).
+
+        SEAT's and CUPRA's client is sent there. The e-mail and password are
+        asked for on one page, or on two in a row; each form posts back to its
+        own URL.
+
+        :returns: The page the sign-in ended on.
+        """
+        password_sent = False
+        for _ in range(_UNIVERSAL_LOGIN_STEPS):
+            # This also stops at a CAPTCHA, which is for the user to solve in
+            # a browser.
+            if problem := parse_universal_login_problem(page.html):
+                raise problem
+            form = parse_login_form(page.html)
+            asks_for_email = "username" in form.fields
+            asks_for_password = "password" in form.fields
+            if "state" not in form.fields or not (asks_for_email or asks_for_password):
+                raise EudaError(
+                    "The sign-in page did not contain the expected form "
+                    f"(fields: {sorted(form.fields)})"
+                )
+            if asks_for_password and password_sent:
+                # The password form rendered again without saying why.
+                raise EudaAuthError("Sign-in failed; check the e-mail and password")
+            if asks_for_email:
+                form.fields["username"] = self._email
+            if asks_for_password:
+                form.fields["password"] = self._password
+                password_sent = True
+            # The value of the form's submit button.
+            form.fields["action"] = "default"
+            target = urljoin(page.url, form.action) if form.action else page.url
+            async with self._post(target, form, referer=page.url) as resp:
+                page = _Page(str(resp.url), await resp.text(), resp.status)
+            _raise_for_login_status(
+                page.status, "password step" if asks_for_password else "e-mail step"
+            )
+            if not is_universal_login(page.url):
+                return page
+        if problem := parse_universal_login_problem(page.html):
+            raise problem
+        raise EudaError(
+            f"Sign-in did not complete after {_UNIVERSAL_LOGIN_STEPS} forms"
+        )
 
     def authorize_url(self) -> str:
         """Return the OIDC authorize URL for this client's brand."""
@@ -243,6 +324,7 @@ class EudaClient:
             "Dataset download",
             _DOWNLOAD_PATH.format(vin=vin, identifier=identifier),
             headers={"filename": file.name, "type": "partial"},
+            allow_zip=True,
         )
         return Dataset.from_json(unzip_json(raw))
 
@@ -255,10 +337,11 @@ class EudaClient:
 
     def _post(self, url: str, form: LoginForm, *, referer: str) -> Any:
         # The form's target comes from the page, so check where the
-        # credentials are about to go.
-        if urlparse(url).hostname != IDENTITY_HOST:
+        # credentials are about to go, and that they go encrypted.
+        target = urlparse(url)
+        if target.scheme != "https" or target.hostname != IDENTITY_HOST:
             raise EudaError(
-                f"Refusing to send credentials to {urlparse(url).hostname!r}"
+                f"Refusing to send credentials to {target.scheme}://{target.hostname}"
             )
         return self._session.post(
             url,
@@ -268,13 +351,19 @@ class EudaClient:
         )
 
     async def _request_bytes(
-        self, what: str, path: str, headers: dict[str, str] | None = None
+        self,
+        what: str,
+        path: str,
+        headers: dict[str, str] | None = None,
+        *,
+        allow_zip: bool = False,
     ) -> bytes:
         """GET a portal path, signing in first and once more on expiry.
 
         :param what: Names the endpoint in error messages, as a capitalised
             phrase such as "Delivery list". Messages must not contain the
             path: it holds the VIN and the request identifier.
+        :param allow_zip: Whether a ZIP file is a valid answer, besides JSON.
         """
         if not self._logged_in:
             await self.login()
@@ -282,21 +371,27 @@ class EudaClient:
         try:
             for attempt in range(2):
                 async with self._get(url, headers) as resp:
-                    if resp.status in (401, 403) and attempt == 0:
-                        _LOGGER.debug(
-                            "Session expired (HTTP %s); signing in", resp.status
-                        )
-                        self._logged_in = False
-                        await self.login()
-                        continue
-                    if resp.status >= 400:
-                        # A 401/403 right after a successful sign-in is the
-                        # portal refusing access, not a bad password.
-                        raise EudaError(
-                            f"{what} failed with HTTP {resp.status}",
-                            status=resp.status,
-                        )
-                    return await resp.read()
+                    url_reached, status = str(resp.url), resp.status
+                    body = await resp.read()
+                sign = _sign_of_expired_session(
+                    url_reached, status, body, allow_zip=allow_zip
+                )
+                if sign is not None and attempt == 0:
+                    _LOGGER.debug("%s %s; signing in again", what, sign)
+                    self._logged_in = False
+                    await self.login()
+                    continue
+                if urlparse(url_reached).hostname == IDENTITY_HOST:
+                    raise EudaError(
+                        f"{what} was sent to the sign-in page, even after "
+                        "signing in again",
+                        transient=True,
+                    )
+                if status >= 400:
+                    # A 401/403 right after a successful sign-in is the
+                    # portal refusing access, not a bad password.
+                    raise EudaError(f"{what} failed with HTTP {status}", status=status)
+                return body
         except aiohttp.ClientError as err:
             raise EudaError(
                 f"{what} failed with a network error: {type(err).__name__}",
@@ -315,6 +410,41 @@ class EudaClient:
         except ValueError as err:
             # Typically a maintenance page served in place of the API.
             raise EudaError(f"{what} did not return JSON", transient=True) from err
+
+
+def is_universal_login(url: str) -> bool:
+    """Whether a URL is one of the identity provider's Auth0 sign-in pages."""
+    parsed = urlparse(url)
+    return (
+        parsed.scheme == "https"
+        and parsed.hostname == IDENTITY_HOST
+        and parsed.path.startswith("/u/login")
+    )
+
+
+def _sign_of_expired_session(
+    url: str, status: int, body: bytes, *, allow_zip: bool
+) -> str | None:
+    """Return why an answer looks like the session has expired, if it does.
+
+    Besides 401 and 403, an expired session can be redirected to the identity
+    provider's sign-in page, which answers 200 with HTML.
+    """
+    if status in (401, 403):
+        return f"answered HTTP {status}"
+    if urlparse(url).hostname == IDENTITY_HOST:
+        return "was redirected to the identity provider"
+    if not 200 <= status < 300 or _looks_like_json(body):
+        return None
+    if allow_zip and body.startswith(b"PK"):
+        return None
+    return "answered with something unexpected"
+
+
+def _looks_like_json(body: bytes) -> bool:
+    """Whether data starts like a JSON document, rather than an HTML page."""
+    first = body[:64].lstrip()[:1]
+    return bool(first) and first in b'{["-0123456789tfn'
 
 
 def _raise_for_login_status(status: int, step: str) -> None:

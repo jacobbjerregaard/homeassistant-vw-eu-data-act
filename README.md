@@ -6,7 +6,7 @@
 # VW Group EU Data Act for Home Assistant
 
 A Home Assistant custom integration that reads your vehicle's data from the
-Volkswagen Group [EU Data Act portal](https://eu-data-act.drivesomethinggreater.com/).
+Volkswagen Group [EU Data Act portal](https://eu-data-act.vwgroup-datahub.com/).
 
 Under the EU Data Act, owners of connected vehicles are entitled to the data
 their vehicle generates, free of charge. The portal serves it for Volkswagen,
@@ -23,7 +23,7 @@ connected-services subscription.
 The integration only downloads data the portal has already produced. It
 cannot create the data request for you.
 
-1. Sign in at <https://eu-data-act.drivesomethinggreater.com/> with your brand
+1. Sign in at <https://eu-data-act.vwgroup-datahub.com/> with your brand
    account (Volkswagen ID, myAudi, myŠkoda, SEAT or CUPRA ID).
 2. Under **Data clusters**, link your vehicle if it is not already listed.
 3. Choose **Get customised data** and set up a **continuous** data request
@@ -81,6 +81,8 @@ reports can be somewhat below what actually goes into the battery.
   through up to three failures in a row before the sensors go unavailable. A
   dataset that cannot be downloaded is retried on the next polls, then
   skipped; the ones before and after it are still used.
+* When the portal answers that it gets too many requests, it is left alone for
+  15 minutes. The sensors keep their values, and nothing is skipped.
 * If the data request is deleted and set up again on the portal, it gets a
   new identifier. The integration follows it automatically.
 * When the password stops working, Home Assistant asks you to sign in again.
@@ -99,7 +101,7 @@ platforms; each sensor reads whichever one the vehicle sends.
 | Sensor | MEB/SSP field | Older platforms |
 | --- | --- | --- |
 | Battery level | `battery_state_report.soc` | `state_of_charge`, `hv_soc` |
-| Target battery level | `settings.target_soc` | |
+| Target battery level | `settings.target_soc`, `battery_care_mode.charge_bcam_threshold` | |
 | Charging power | `battery_state_report.charge_power` | |
 | Charging time remaining | `battery_state_report.remaining_charging_time_complete` | `remaining_charging_time` |
 | Charging state | `charging_state_report.current_charge_state` | `charging_state` |
@@ -193,9 +195,15 @@ How they are worked out, and what to keep in mind:
 
 * **Capacity** is the energy a charging session put in (integrated from the
   charging power) divided by the percentage it added, taken as the median of
-  the 20 most recent sessions that added at least 20 %. Single sessions vary
-  by several kWh, as the state of charge is only reported in whole percent;
-  the median is steady.
+  the sessions in the last six months that added at least 20 %. AC sessions
+  averaging 6 kW or more are used if there are any: the vehicle reports AC
+  power in whole kW, which understates slow charging. Single sessions vary by several kWh, as
+  the state of charge is only reported in whole percent; the median is steady.
+* **Charges without a reported charging power** are recognised by the battery
+  level rising. Their energy comes from the estimated capacity, and their
+  average and peak power are unknown.
+* **Energy used while parked** leaves out drops while the cable is plugged in,
+  and drops followed by the odometer moving within 15 minutes.
 * **Consumption** is the net change in state of charge, converted to kWh
   with that capacity, over the distance on the odometer. Weekly and monthly
   consumption includes energy used while parked; the temperature bands only

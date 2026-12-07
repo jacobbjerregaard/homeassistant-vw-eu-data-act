@@ -1,6 +1,7 @@
 """Tests for reading the history in a one-off export."""
 
 import io
+import json
 import zipfile
 from datetime import UTC, datetime
 
@@ -95,3 +96,31 @@ def test_unreadable_file(tmp_path):
         zipped.writestr("readme.txt", "hello")
     with pytest.raises(EudaError):
         read_export_file(empty_zip)
+
+
+def test_charging_and_plug_state_become_observations():
+    entries = [
+        ("plugConnectionState", "connected", "10:00"),
+        ("chargingState", "CHARGING", "10:01"),
+        ("chargingState", "notReadyForCharging", "11:00"),
+    ]
+    document = {
+        "Data": [
+            {
+                "dataFieldName": name,
+                "value": value,
+                "timestampUtc": f"2026-09-01T{time}:00Z",
+            }
+            for name, value, time in entries
+        ]
+    }
+    observations = read_export(io.StringIO(json.dumps(document))).observations()
+    assert [o.plugged_in for o in observations] == [True, None, None]
+    assert [o.charging for o in observations] == [None, True, False]
+
+
+def test_a_large_file_that_is_not_an_export_is_not_read_to_the_end():
+    stream = io.StringIO("x" * (5 << 20))
+    with pytest.raises(EudaError, match="no Data array"):
+        read_export(stream)
+    assert stream.tell() < 2 << 20
