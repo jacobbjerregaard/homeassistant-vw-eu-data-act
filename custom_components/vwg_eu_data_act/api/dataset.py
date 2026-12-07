@@ -163,13 +163,17 @@ class Dataset:
             index.setdefault(point.name, point)
         return index
 
-    def get(self, name: str, key: str | None = None) -> DataPoint | None:
+    def get(
+        self, name: str, key: str | None = None, *, by_name: bool = True
+    ) -> DataPoint | None:
         """Return one data point for a field name, which may be duplicated.
 
         :param key: The data dictionary key to prefer. The dictionary lists
             several keys for many names, and they are not interchangeable:
             three of the four ``battery_state_report.soc`` keys hold the state
             of charge when charging *started*.
+        :param by_name: Whether a dataset without ``key`` falls back to the
+            name. Not for names whose other keys mean something else.
 
         Without a known key there is no way to tell which of several
         same-named points is meant, so the one with the lowest key is chosen:
@@ -178,11 +182,15 @@ class Dataset:
         """
         if key is not None and (point := self.points.get(key)) is not None:
             return point
+        if key is not None and not by_name:
+            return None
         return self._by_name.get(name)
 
-    def value(self, name: str, key: str | None = None) -> Value:
+    def value(
+        self, name: str, key: str | None = None, *, by_name: bool = True
+    ) -> Value:
         """Return the parsed value of a field, or ``None`` when absent."""
-        point = self.get(name, key)
+        point = self.get(name, key, by_name=by_name)
         return None if point is None else point.value
 
     @property

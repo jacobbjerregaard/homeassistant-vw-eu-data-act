@@ -83,6 +83,9 @@ class Field:
     convert: Converter = as_number
     #: A companion field holding the distance unit, such as ``mileage.unit``.
     unit_field: str | None = None
+    #: Whether a dataset without ``key`` gives the field under another key of
+    #: the same name.
+    by_name: bool = True
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -103,7 +106,14 @@ SENSORS: tuple[EudaSensorDescription, ...] = (
             # Preferred: it is also in the reduced datasets a parked vehicle
             # delivers, where battery_state_report.soc is left out.
             Field("battery_level_HV.value", "ac1108b1-b8cc-3db9-a663-03d387e42223"),
-            Field("battery_state_report.soc", "506cb83e-f99f-3af3-bbeb-0429b69a78d9"),
+            # By key only: the field's three other keys hold the state of
+            # charge when charging started, which a charging vehicle sends
+            # without this one.
+            Field(
+                "battery_state_report.soc",
+                "506cb83e-f99f-3af3-bbeb-0429b69a78d9",
+                by_name=False,
+            ),
             Field("state_of_charge", "ae0294b4-1286-3e98-a818-1485b8d88430"),
             Field("hv_soc", "f89ed652-d104-3fa6-b7e2-ab7543309e7b"),
         ),
@@ -112,7 +122,15 @@ SENSORS: tuple[EudaSensorDescription, ...] = (
         key="target_battery_level",
         translation_key="target_battery_level",
         native_unit_of_measurement=PERCENTAGE,
-        fields=(Field("settings.target_soc", "b3b04f31-b10e-38aa-b8ad-c0da7c06caea"),),
+        fields=(
+            Field("settings.target_soc", "b3b04f31-b10e-38aa-b8ad-c0da7c06caea"),
+            # Where the target is set while battery care mode is on; also in
+            # requests with only the Charging cluster, unlike the setting.
+            Field(
+                "battery_care_mode.charge_bcam_threshold",
+                "9185af4f-0ef9-3e85-a533-340303acb264",
+            ),
+        ),
     ),
     EudaSensorDescription(
         key="charging_power",
@@ -225,7 +243,8 @@ SENSORS: tuple[EudaSensorDescription, ...] = (
 def find_field(description: EudaSensorDescription, dataset: Dataset) -> Field | None:
     """Return the first of a sensor's fields the dataset has a value for."""
     for candidate in description.fields:
-        if dataset.value(candidate.name, candidate.key) is not None:
+        value = dataset.value(candidate.name, candidate.key, by_name=candidate.by_name)
+        if value is not None:
             return candidate
     return None
 
@@ -242,7 +261,7 @@ def read_value(
     unit = description.native_unit_of_measurement
     if field is None:
         return None, unit
-    value = field.convert(dataset.value(field.name, field.key))
+    value = field.convert(dataset.value(field.name, field.key, by_name=field.by_name))
     if field.unit_field:
         reported = dataset.value(field.unit_field)
         if isinstance(reported, str):

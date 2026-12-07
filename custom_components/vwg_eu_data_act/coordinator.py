@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from http import HTTPStatus
 from typing import TYPE_CHECKING
 
 from homeassistant.config_entries import ConfigEntry
@@ -14,6 +15,7 @@ from homeassistant.helpers.update_coordinator import (
     DataUpdateCoordinator,
     UpdateFailed,
 )
+from homeassistant.util import dt as dt_util
 
 from .api.client import EudaClient
 from .api.dataset import Dataset, DatasetFile
@@ -31,6 +33,7 @@ from .const import (
     INITIAL_DATASETS,
     MAX_FILE_ATTEMPTS,
     MAX_TRANSIENT_FAILURES,
+    RATE_LIMIT_PAUSE,
     UPDATE_INTERVAL,
 )
 
@@ -84,6 +87,8 @@ class EudaCoordinator(DataUpdateCoordinator[VehicleData]):
         self.dictionary = dictionary
         self.vin: str = config_entry.data[CONF_VIN]
         self._transient_failures = 0
+        #: The portal asked for fewer requests: it is not asked before this.
+        self._paused_until: datetime | None = None
         #: Failed download attempts per delivery file name.
         self._file_failures: dict[str, int] = {}
         #: The datasets downloaded by the latest update, oldest first, each
@@ -99,6 +104,19 @@ class EudaCoordinator(DataUpdateCoordinator[VehicleData]):
         return self.config_entry.data[CONF_IDENTIFIER]
 
     async def _async_update_data(self) -> VehicleData:
+        if self._paused_until is not None:
+            if dt_util.utcnow() < self._paused_until:
+                self.received = []
+                if self.data is not None and self.last_update_success:
+                    return self.data
+                raise UpdateFailed(
+                    translation_domain=DOMAIN,
+                    translation_key="update_failed",
+                    translation_placeholders={
+                        "error": "The portal asked for fewer requests"
+                    },
+                )
+            self._paused_until = None
         try:
             data = await self._async_fetch()
         except EudaAuthError as err:
@@ -114,6 +132,8 @@ class EudaCoordinator(DataUpdateCoordinator[VehicleData]):
                 translation_domain=DOMAIN, translation_key="no_data"
             ) from err
         except EudaError as err:
+            if err.status == HTTPStatus.TOO_MANY_REQUESTS:
+                self._pause()
             self._transient_failures += 1
             if (
                 err.is_transient
@@ -130,6 +150,11 @@ class EudaCoordinator(DataUpdateCoordinator[VehicleData]):
 
         self._transient_failures = 0
         return data
+
+    def _pause(self) -> None:
+        """Leave the portal alone for a while after it answered 429."""
+        self._paused_until = dt_util.utcnow() + RATE_LIMIT_PAUSE
+        _LOGGER.debug("Too many requests; next check after %s", self._paused_until)
 
     def _nothing_yet(self) -> VehicleData:
         """Return the previous state, or an empty one before any delivery.
@@ -179,10 +204,18 @@ class EudaCoordinator(DataUpdateCoordinator[VehicleData]):
                 raise
             except EudaError as err:
                 error = err
+                if err.status == HTTPStatus.TOO_MANY_REQUESTS:
+                    # The rest waits too. It is not the file's fault, so this
+                    # does not count towards skipping it.
+                    self._pause()
+                    break
                 self._record_failure(file, err)
                 continue
             dataset = received if dataset is None else dataset.merged_with(received)
-            newest = file
+            self._file_failures.pop(file.name, None)
+            # A retried file can be older than one merged before it.
+            if newest is None or _created(file) > _created(newest):
+                newest = file
             self.received.append((file, received))
 
         if dataset is None or newest is None:
@@ -199,12 +232,20 @@ class EudaCoordinator(DataUpdateCoordinator[VehicleData]):
         return sorted((file for file in files if file.has_content), key=_created)
 
     def _pending(self, files: list[DatasetFile]) -> list[DatasetFile]:
-        """Return the files to download and merge, oldest first."""
+        """Return the files to download and merge, oldest first.
+
+        These are the new ones, and earlier ones that failed and have attempts
+        left, even when a newer one has been merged since.
+        """
         if self.data is None or self.data.file is None:
             candidates = files[-INITIAL_DATASETS:]
         else:
             merged = _created(self.data.file)
-            candidates = [file for file in files if _created(file) > merged]
+            candidates = [
+                file
+                for file in files
+                if _created(file) > merged or file.name in self._file_failures
+            ]
         return [
             file
             for file in candidates

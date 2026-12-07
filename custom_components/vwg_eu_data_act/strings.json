@@ -3,7 +3,7 @@
     "step": {
       "user": {
         "title": "Sign in to the EU Data Act portal",
-        "description": "Use the same brand account you sign in to eu-data-act.drivesomethinggreater.com with. A continuous data request must already be set up for the vehicle on the portal.",
+        "description": "Use the same brand account you sign in to eu-data-act.vwgroup-datahub.com with. A continuous data request must already be set up for the vehicle on the portal.",
         "data": {
           "brand": "Brand",
           "email": "E-mail",
@@ -31,7 +31,7 @@
       "invalid_auth": "The e-mail or password was rejected.",
       "cannot_connect": "Could not reach the EU Data Act portal. It may be temporarily down; try again later.",
       "no_data_request": "This vehicle has no continuous data request. Set one up under Data clusters on the portal, then try again.",
-      "action_required": "Your account needs attention before it can be used, for example new terms of use to accept. Sign in once at eu-data-act.drivesomethinggreater.com in a browser, then try again."
+      "action_required": "Your account needs attention before it can be used, for example new terms of use to accept. Sign in once at eu-data-act.vwgroup-datahub.com in a browser, then try again."
     },
     "abort": {
       "already_configured": "This vehicle is already configured.",
