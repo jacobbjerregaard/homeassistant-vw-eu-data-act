@@ -20,12 +20,13 @@ SOC = "ac1108b1-b8cc-3db9-a663-03d387e42223"  # battery_level_HV.value
 POWER = "c8cb205f-01c6-3c81-bda1-059b99ae6515"  # charge_power
 MILEAGE = "75d65f00-5fa8-334a-826d-e73e91fe5c8d"  # mileage.value
 OUTSIDE = "b6ea5ae8-53ff-386d-8415-1baa0602bbb6"  # outdoor_temperature
+FULL = "09ed1319-7b17-31c6-ba74-817ce91a4c1d"  # maximal_energy_content
 
 #: Monday 14 September 2026, 06:00 UTC: ISO week 38.
 MONDAY = datetime(2026, 9, 14, 6, tzinfo=UTC)
 
 
-def snapshot(minutes, *, soc=None, power=None, km=None, outside=None):
+def snapshot(minutes, *, soc=None, power=None, km=None, outside=None, full=None):
     """A continuous-feed dataset captured ``minutes`` after MONDAY."""
     when = MONDAY + timedelta(minutes=minutes)
     points = [
@@ -36,6 +37,7 @@ def snapshot(minutes, *, soc=None, power=None, km=None, outside=None):
         (POWER, "battery_state_report.charge_power", power),
         (MILEAGE, "mileage.value", km),
         (OUTSIDE, "outdoor_temperature", outside),
+        (FULL, "energy_contents.maximal_energy_content.physical_value", full),
     ):
         if value is not None:
             points.append({"key": key, "dataFieldName": name, "value": str(value)})
@@ -111,6 +113,56 @@ async def test_figures_from_the_live_feed(hass, client, config_entry, freezer):
     assert float(_state(hass, "energy_used").state) == pytest.approx(
         capacity * 0.16, abs=0.05
     )
+
+
+#: A charge whose power is only reported every 75 minutes, as an ID.7 does,
+#: then 120 km on 16 %.
+SPARSE_FEED = [
+    snapshot(0, soc=40, power=9.8, km=10_000, outside=8),
+    snapshot(75, soc=56, power=9.8),
+    snapshot(150, soc=72, power=0.0),
+    snapshot(600, soc=72, km=10_000, outside=8),
+    snapshot(700, soc=56, km=10_120, outside=8),
+]
+
+
+async def test_figures_from_the_reported_capacity(hass, client, config_entry, freezer):
+    freezer.move_to(MONDAY + timedelta(hours=14))
+    client.files = []
+    await _setup(hass, config_entry)
+    await _deliver(hass, client, config_entry, SPARSE_FEED)
+    assert _state(hass, "usable_battery_capacity").state == "unknown"
+    assert _state(hass, "consumption_this_week").state == "unknown"
+    assert _state(hass, "energy_used").state == "0.0"
+
+    # The car reports tenths of a kWh, in a dataset with nothing else.
+    await _deliver(hass, client, config_entry, [snapshot(710, full="758.0")])
+    assert float(_state(hass, "usable_battery_capacity").state) == 75.8
+    expected = 75.8 * 0.16
+    assert float(_state(hass, "energy_used").state) == pytest.approx(expected, abs=0.01)
+    for key in (
+        "consumption_this_week",
+        "consumption_this_month",
+        "consumption_0_10_degc",
+    ):
+        assert float(_state(hass, key).state) == pytest.approx(
+            expected / 120 * 100, abs=0.1
+        )
+
+    assert await hass.config_entries.async_reload(config_entry.entry_id)
+    await hass.async_block_till_done()
+    assert float(_state(hass, "usable_battery_capacity").state) == 75.8
+
+
+@pytest.mark.parametrize("full", ["77.0", "75800", "0.0", "INVALID"])
+async def test_reported_capacity_in_another_unit_is_ignored(
+    hass, client, config_entry, freezer, full
+):
+    freezer.move_to(MONDAY + timedelta(hours=14))
+    client.files = []
+    await _setup(hass, config_entry)
+    await _deliver(hass, client, config_entry, [snapshot(0, soc=40, full=full)])
+    assert _state(hass, "usable_battery_capacity").state == "unknown"
 
 
 async def test_figures_survive_a_restart(hass, client, config_entry, freezer):

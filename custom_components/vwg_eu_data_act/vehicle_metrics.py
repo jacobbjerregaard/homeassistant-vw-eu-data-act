@@ -31,14 +31,31 @@ from .api.metrics import (
     summarize,
 )
 from .const import DOMAIN
-from .descriptions import SENSORS, read_value
+from .descriptions import SENSORS, as_number, read_value
 
 STORAGE_VERSION = 1
 #: How long after a change the figures are written to disk.
 SAVE_DELAY = 60
 
 _KM_PER_MILE = 1.609344
+
+#: The energy a full battery holds. The data dictionary states no unit. An
+#: ID.7 reports 758.0, and an ID.7's charging history gave about 75 kWh, so it
+#: is taken to be tenths of a kWh. Values outside the range are in some other
+#: unit, or not valid.
+_FULL_ENERGY = (
+    "energy_contents.maximal_energy_content.physical_value",
+    "09ed1319-7b17-31c6-ba74-817ce91a4c1d",
+)
+_FULL_ENERGY_RANGE = (100, 2000)
 _DESCRIPTIONS = {description.key: description for description in SENSORS}
+
+
+def full_energy(dataset: Dataset) -> float | None:
+    """Return what the vehicle says a full battery holds, in kWh."""
+    value = as_number(dataset.value(*_FULL_ENERGY))
+    low, high = _FULL_ENERGY_RANGE
+    return value / 10 if value is not None and low <= value <= high else None
 
 
 def observation_from(file: DatasetFile, dataset: Dataset) -> Observation | None:
@@ -80,12 +97,14 @@ def observation_from(file: DatasetFile, dataset: Dataset) -> Observation | None:
         temperature=read("outside_temperature"),
         charging=is_charging(charging_state),
         plugged_in=is_plugged_in(read_text("plug_state"), charging_state),
+        full_energy=full_energy(dataset),
     )
     if (
         observation.soc is None
         and observation.odometer is None
         and observation.charge_power is None
         and observation.temperature is None
+        and observation.full_energy is None
     ):
         return None
     return observation
@@ -128,6 +147,9 @@ class MetricsRuntime:
     def _refresh(self) -> None:
         trackers = [t for t in (self.history, self.live) if t is not None]
         self.summary = summarize(*trackers)
+        # The live tracker converts with the summary's capacity, which it only
+        # sees now.
+        self.live.convert_pending()
 
     @callback
     def _save(self) -> None:

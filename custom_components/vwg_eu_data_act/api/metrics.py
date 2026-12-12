@@ -18,7 +18,8 @@ State of charge is reported in whole percent and jitters, so energy used is
 taken from the *net* change between readings: counting only the drops
 overstates it by about a fifth. It is converted to kWh with the estimated
 capacity, which comes from the charging sessions: energy integrated from the
-charging power, divided by the percentage gained.
+charging power, divided by the percentage gained. Until there is a good estimate,
+the battery's energy content as the vehicle reports it is used, if it does.
 """
 
 from __future__ import annotations
@@ -49,6 +50,10 @@ MIN_SESSION_KWH = 0.5
 #: charging power seen and no session just ended, is a charge the readings
 #: missed, as can happen with the continuous feed's 15-minute snapshots.
 UNSEEN_CHARGE = 3.0
+#: A session with holes in its power readings is topped up to what the state of
+#: charge gained when it falls short by more than this many percent of the
+#: battery; less is within the rounding of the state of charge.
+TOP_UP_MIN = 1.0
 #: While the vehicle says it is charging, gaps in its reports up to this long
 #: are charged through: it often reports in bursts some 48 minutes apart while
 #: charging steadily. Longer ones can be an outage that hides a whole trip.
@@ -100,6 +105,8 @@ class Observation:
     charging: bool | None = None
     #: Whether a charging cable is plugged in, when the vehicle says.
     plugged_in: bool | None = None
+    #: The energy a full battery holds, in kWh, when the vehicle says.
+    full_energy: float | None = None
 
 
 #: The charge state report's values that mean charging, without their
@@ -153,6 +160,21 @@ def _current_capacity(estimates: list[tuple[datetime, float]]) -> float | None:
         ),
         1,
     )
+
+
+def _best_capacity(
+    estimates: list[tuple[datetime, float]],
+    reported: tuple[datetime, float] | None,
+    rough: list[tuple[datetime, float]],
+) -> float | None:
+    """Return the capacity from the best source there is.
+
+    Good estimates come first, as they are measured. What the vehicle reports
+    beats the rough ones, which read low.
+    """
+    if not estimates and reported is not None:
+        return round(reported[1], 1)
+    return _current_capacity(estimates or rough)
 
 
 def _band(temperature: float | None) -> str | None:
@@ -210,6 +232,9 @@ class VehicleMetrics:
         self.capacity_estimates: list[tuple[datetime, float]] = []
         #: From slow and DC sessions, for when there are no better ones.
         self.rough_estimates: list[tuple[datetime, float]] = []
+        #: What the vehicle last said a full battery holds, and when. Some
+        #: report the charging power too rarely for any estimate.
+        self.reported_capacity: tuple[datetime, float] | None = None
 
         self.charged_kwh = 0.0
         self.used_kwh = 0.0
@@ -253,6 +278,13 @@ class VehicleMetrics:
 
     def add(self, obs: Observation) -> None:
         """Feed one observation; it must not be older than the last one."""
+        # Taken from an older observation too: at start-up the newest datasets
+        # are fed again, and a parked vehicle may not repeat it for days.
+        if obs.full_energy is not None and (
+            self.reported_capacity is None or obs.time >= self.reported_capacity[0]
+        ):
+            self.reported_capacity = (obs.time, obs.full_energy)
+            self.convert_pending()
         if self.last_time is not None and obs.time < self.last_time:
             return
         if self.first_time is None:
@@ -263,7 +295,7 @@ class VehicleMetrics:
         if self._session is not None and obs.time - self._session["last"] > (
             CHARGING_GAP if self._car_charging else SESSION_GAP
         ):
-            self._end_session()
+            self._end_session(obs.time)
         if (
             self._parked_drops
             and obs.time - self._parked_drops[-1]["time"] > LATE_ODOMETER
@@ -379,12 +411,41 @@ class VehicleMetrics:
             if dc:
                 bucket["dc"] += kwh
 
-    def _end_session(self) -> None:
+    def _missing_energy(
+        self, kwh: float, soc_start: float | None, soc_end: float | None
+    ) -> float:
+        """Return what a session with holes lacks, by the state of charge."""
+        capacity = self.capacity
+        if capacity is None or soc_start is None or soc_end is None:
+            return 0.0
+        missing = (soc_end - soc_start) / 100 * capacity - kwh
+        return missing if missing > TOP_UP_MIN / 100 * capacity else 0.0
+
+    def _end_session(self, now: datetime) -> None:
         session, self._session = self._session, None
         if session is None:
             return
         self._last_session_end = session["last"]
+        # Holes are gaps between power readings, or after the last one when it
+        # was not zero: charging may have gone on unseen.
+        holes = session["max_gap"] > INTEGRATION_GAP.total_seconds() or (
+            self._power is not None
+            and self._power > 0
+            and self._power_time is not None
+            and now - self._power_time > INTEGRATION_GAP
+        )
+        measured = session["kwh"]
+        if holes and (
+            missing := self._missing_energy(measured, session["soc_start"], self._soc)
+        ):
+            session["kwh"] += missing
+            # When the charge was last seen; now can be long after it.
+            self._add_charged(self._soc_time or now, missing, dc=session["dc"])
         if session["kwh"] < MIN_SESSION_KWH:
+            if holes:
+                # Nothing seen of it yet: let a rise that follows count as an
+                # unseen charge, not as this session settling.
+                self._last_session_end = None
             return
         self.sessions += 1
         hours = (session["last"] - session["start"]).total_seconds() / 3600
@@ -392,7 +453,10 @@ class VehicleMetrics:
             "start": session["start"].isoformat(),
             "end": session["last"].isoformat(),
             "energy": round(session["kwh"], 2),
-            "average_power": round(session["kwh"] / hours, 1) if hours > 0 else None,
+            # Over the time the power was seen, so without what was topped up.
+            "average_power": round(measured / hours, 1)
+            if hours > 0 and measured > 0
+            else None,
             "peak_power": round(session["peak"], 1),
             "type": "DC" if session["dc"] else "AC",
             "soc_start": session["soc_start"],
@@ -404,6 +468,7 @@ class VehicleMetrics:
             "soc_start": session["soc_start"],
             "soc_last": self._soc,
             "dense": session["max_gap"] <= CAPACITY_MAX_GAP.total_seconds(),
+            "holes": holes,
             "hours": hours,
             "dc": session["dc"],
         }
@@ -464,6 +529,14 @@ class VehicleMetrics:
         if settling is None:
             return
         end = soc if soc is not None else settling["soc_last"]
+        # Absent in state stored by earlier versions.
+        if settling.get("holes") and self.last_session is not None:
+            missing = self._missing_energy(settling["kwh"], settling["soc_start"], end)
+            if missing:
+                when = self._soc_time or settling["end"]
+                self._add_charged(when, missing, dc=settling["dc"])
+                self.last_session["energy"] = round(settling["kwh"] + missing, 2)
+                self.last_session["soc_end"] = end
         if end is None or settling["soc_start"] is None or not settling["dense"]:
             return
         gain = end - settling["soc_start"]
@@ -481,7 +554,7 @@ class VehicleMetrics:
         )
         estimates.append((settling["end"], settling["kwh"] / gain * 100))
         del estimates[:-CAPACITY_HISTORY]
-        self._convert_pending()
+        self.convert_pending()
 
     def _add_soc(self, when: datetime, soc: float) -> None:
         previous, self._soc = self._soc, soc
@@ -489,7 +562,9 @@ class VehicleMetrics:
         odometer_before, self._odometer_at_soc = self._odometer_at_soc, self._odometer
         if self._session is not None:
             return
+        topped_up = False
         if self._settling is not None:
+            topped_up = bool(self._settling.get("holes")) and self.capacity is not None
             self._finish_settling(soc)
         if previous is None or previous_time is None:
             return
@@ -510,7 +585,12 @@ class VehicleMetrics:
                 # Still charging, by the vehicle's word, with no power
                 # readings: energy that went in. Otherwise it is the charge
                 # settling, not energy coming back.
-                if self._car_charging and (capacity := self.capacity) is not None:
+                # Settling a session with holes has already counted the rise.
+                if (
+                    self._car_charging
+                    and not topped_up
+                    and (capacity := self.capacity) is not None
+                ):
                     self._add_charged(when, change / 100 * capacity, dc=False)
                 return
 
@@ -567,7 +647,8 @@ class VehicleMetrics:
                 self._pending_parked -= used
                 self._pending_drive += used
 
-    def _convert_pending(self) -> None:
+    def convert_pending(self) -> None:
+        """Book the charge used before any capacity was known, once one is."""
         capacity = self.capacity
         if capacity is None:
             return
@@ -583,8 +664,10 @@ class VehicleMetrics:
 
     @property
     def own_capacity(self) -> float | None:
-        """The median of this tracker's recent capacity estimates, in kWh."""
-        return _current_capacity(self.capacity_estimates or self.rough_estimates)
+        """This tracker's capacity in kWh: estimated, or else as reported."""
+        return _best_capacity(
+            self.capacity_estimates, self.reported_capacity, self.rough_estimates
+        )
 
     @property
     def capacity(self) -> float | None:
@@ -607,6 +690,9 @@ class VehicleMetrics:
             "rough_estimates": [
                 [when.isoformat(), kwh] for when, kwh in self.rough_estimates
             ],
+            "reported_capacity": None
+            if self.reported_capacity is None
+            else [self.reported_capacity[0].isoformat(), self.reported_capacity[1]],
             "charged_kwh": self.charged_kwh,
             "used_kwh": self.used_kwh,
             "parked_kwh": self.parked_kwh,
@@ -654,6 +740,9 @@ class VehicleMetrics:
         metrics.bands = data.get("bands") or {}
         metrics.capacity_estimates = _estimates(data.get("capacity_estimates"))
         metrics.rough_estimates = _estimates(data.get("rough_estimates"))
+        # Absent in state stored by earlier versions.
+        if reported := data.get("reported_capacity"):
+            metrics.reported_capacity = next(iter(_estimates([reported])), None)
         metrics.charged_kwh = float(data.get("charged_kwh") or 0)
         metrics.used_kwh = float(data.get("used_kwh") or 0)
         metrics.parked_kwh = float(data.get("parked_kwh") or 0)
@@ -801,8 +890,14 @@ def summarize(*trackers: VehicleMetrics) -> Summary:
         ):
             last_session = tracker.last_session
 
+    reported = max(
+        (t.reported_capacity for t in trackers if t.reported_capacity is not None),
+        default=None,
+    )
     return Summary(
-        capacity=_current_capacity(estimates),
+        capacity=_best_capacity(
+            [] if rough else estimates, reported, estimates if rough else []
+        ),
         weeks=weeks,
         months=months,
         bands=bands,

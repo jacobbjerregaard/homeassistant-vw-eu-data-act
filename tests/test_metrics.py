@@ -300,6 +300,88 @@ def test_bursts_while_the_vehicle_says_charging_are_one_session():
     assert without.charged_kwh == pytest.approx(3 * 9 * 4 / 60)
 
 
+def with_capacity(kwh=80.0):
+    return VehicleMetrics(capacity=lambda: kwh)
+
+
+def test_a_charge_that_ends_in_a_gap_is_topped_up():
+    tracker = with_capacity()
+    tracker.add(Observation(at(0), soc=40, charge_power=10.0, charging=True))
+    tracker.add(Observation(at(60), soc=52, charge_power=10.0, charging=True))
+    # Two hours later it is done; when it stopped was not reported.
+    tracker.add(Observation(at(179), soc=75, charge_power=0.0, charging=False))
+    assert tracker.charged_kwh == pytest.approx(10)
+    tracker.add(Observation(at(240), soc=75))
+
+    assert tracker.sessions == 1
+    assert tracker.charged_kwh == pytest.approx(80 * 0.35)
+    assert tracker.used_kwh == 0
+    session = tracker.last_session
+    assert (session["energy"], session["soc_start"], session["soc_end"]) == (28, 40, 75)
+    # Of the part whose power was seen.
+    assert session["average_power"] == 10.0
+    assert sum(b["charged"] for b in tracker.weeks.values()) == pytest.approx(28)
+    # Sessions with holes still say nothing about the capacity.
+    assert not tracker.capacity_estimates
+    assert not tracker.rough_estimates
+
+
+def test_a_charge_with_one_power_reading_is_a_session():
+    tracker = with_capacity()
+    tracker.add(Observation(at(0), soc=58, charge_power=9.8, charging=True))
+    tracker.add(Observation(at(50), soc=68))
+    tracker.add(Observation(at(100), soc=78, charge_power=0.0, charging=False))
+    tracker.add(Observation(at(160), soc=71, odometer=1000))
+    assert tracker.sessions == 1
+    assert tracker.charged_kwh == pytest.approx(80 * 0.2)
+    assert tracker.last_session["average_power"] is None
+
+
+def test_a_rise_first_seen_after_the_session_is_counted_once():
+    for charging in (None, True):
+        tracker = with_capacity()
+        tracker.add(Observation(at(0), soc=40, charge_power=10.0, charging=charging))
+        tracker.add(Observation(at(15), charge_power=10.0, charging=charging))
+        # Reports stop, past the end of the session.
+        tracker.add(Observation(at(134), soc=60, charging=charging))
+        tracker.add(Observation(at(300), soc=60, charge_power=0.0, charging=False))
+        assert tracker.sessions == 1
+        assert tracker.charged_kwh == pytest.approx(80 * 0.2)
+
+
+def test_a_blip_followed_by_a_gap_is_an_unseen_charge():
+    tracker = with_capacity()
+    tracker.add(Observation(at(0), soc=40, charge_power=10.0))
+    tracker.add(Observation(at(100), soc=60))
+    assert tracker.sessions == 1
+    assert tracker.charged_kwh == pytest.approx(80 * 0.2)
+
+
+def test_a_session_without_holes_is_not_topped_up():
+    tracker = with_capacity(200.0)
+    charge(tracker, 0, 50, 80)
+    assert tracker.charged_kwh == pytest.approx(KWH)
+
+
+def test_rounding_of_the_state_of_charge_is_not_topped_up():
+    tracker = with_capacity()
+    tracker.add(Observation(at(0), soc=40, charge_power=10.0, charging=True))
+    tracker.add(Observation(at(60), soc=53, charge_power=10.0, charging=True))
+    tracker.add(Observation(at(65), soc=53, charge_power=0.0, charging=False))
+    tracker.add(Observation(at(120), soc=53))
+    assert tracker.charged_kwh == pytest.approx(10 + 5 * 5 / 60)
+
+
+def test_a_top_up_after_a_restart():
+    tracker = with_capacity()
+    tracker.add(Observation(at(0), soc=40, charge_power=10.0, charging=True))
+    tracker.add(Observation(at(60), soc=52, charge_power=10.0, charging=True))
+    restored = VehicleMetrics.from_dict(tracker.to_dict(), capacity=lambda: 80.0)
+    restored.add(Observation(at(179), soc=75, charge_power=0.0, charging=False))
+    restored.add(Observation(at(240), soc=75))
+    assert restored.charged_kwh == pytest.approx(28)
+
+
 def test_an_outage_is_not_charged_through():
     tracker = bursts(True, apart=24 * 60)
     assert tracker.charged_kwh == pytest.approx(3 * 9 * 4 / 60)
@@ -361,6 +443,56 @@ def test_slow_and_dc_sessions_only_count_without_better_ones():
     assert summarize(tracker).capacity == round(CAPACITY, 1)
 
 
+def test_reported_capacity_when_power_is_reported_too_rarely():
+    tracker = VehicleMetrics()
+    tracker.add(Observation(at(0), soc=40, charge_power=10.0, charging=True))
+    tracker.add(Observation(at(75), soc=56, charge_power=10.0, charging=True))
+    tracker.add(Observation(at(150), soc=73, charge_power=10.0, charging=True))
+    tracker.add(Observation(at(160), soc=73, charge_power=0.0, charging=False))
+    drive(tracker, 300, 73, 53, 1000, 1100)
+    assert tracker.sessions == 1
+    assert tracker.own_capacity is None
+    assert tracker.used_kwh == 0
+
+    # The charge used before it was known is booked once it is.
+    tracker.add(Observation(at(400), full_energy=75.8))
+    assert tracker.own_capacity == 75.8
+    assert tracker.used_kwh == pytest.approx(75.8 * 0.2)
+    summary = summarize(tracker)
+    assert summary.capacity == 75.8
+    assert summary.consumption(summary.weeks["2026-W03"]) == pytest.approx(
+        75.8 * 0.2, abs=0.05
+    )
+    # It is not an estimate, so it does not make a trend.
+    assert summary.capacity_by_month == {}
+
+
+def test_reported_capacity_ranks_between_good_and_rough_estimates():
+    tracker = VehicleMetrics()
+    charge(tracker, 0, 50, 80, power=3.0, minutes=480)
+    assert tracker.rough_estimates
+    tracker.add(Observation(at(600), full_energy=75.8))
+    assert summarize(tracker).capacity == tracker.own_capacity == 75.8
+
+    charge(tracker, 1000, 50, 80)
+    assert tracker.own_capacity == pytest.approx(CAPACITY, abs=0.05)
+    assert summarize(tracker).capacity == tracker.own_capacity
+
+
+def test_reported_capacity_keeps_the_newest_and_is_stored():
+    tracker = VehicleMetrics()
+    tracker.add(Observation(at(60), soc=50))
+    # Fed again at start-up: older than the last reading, but the only one.
+    tracker.add(Observation(at(0), full_energy=75.8))
+    assert tracker.own_capacity == 75.8
+    tracker.add(Observation(at(120), full_energy=75.2))
+    tracker.add(Observation(at(30), full_energy=76.0))
+    assert tracker.own_capacity == 75.2
+
+    restored = VehicleMetrics.from_dict(tracker.to_dict())
+    assert restored.reported_capacity == (at(120), 75.2)
+
+
 def test_capacity_is_the_median_of_the_last_six_months():
     tracker = VehicleMetrics()
     charge(tracker, 0, 50, 80)
@@ -380,6 +512,7 @@ def test_state_stored_by_version_0_3_still_loads():
     stored = tracker.to_dict()
     for key in ("car_charging", "plugged_in", "parked_drops", "rough_estimates"):
         del stored[key]
+    del stored["reported_capacity"]
     for key in ("hours", "dc"):
         del stored["settling"][key]
 

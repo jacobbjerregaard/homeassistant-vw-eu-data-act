@@ -63,7 +63,7 @@ battery a vehicle has; in Denmark, Motorregistret shows the variant.
 
 It is only used for the **Battery health** sensor. Consumption and the other
 figures keep using the capacity estimated from charging, which is measured
-on your vehicle. A large gap between the two can also mean the estimate
+on your vehicle, or the one your vehicle reports until there is an estimate. A large gap between the two can also mean the estimate
 reads low, rather than a worn battery: the charging power the vehicle
 reports can be somewhat below what actually goes into the battery.
 
@@ -186,8 +186,8 @@ arrives and, when you import a one-off export, from the vehicle's history.
 | Consumption this week / last week | kWh/100 km per calendar week; *last week* lists the past 26 weeks as an attribute |
 | Consumption this month / last month | kWh/100 km per month; *last month* lists the past 24 months as an attribute |
 | Consumption below 0 °C, 0–10 °C, 10–20 °C, above 20 °C | Consumption while driving, by outside temperature |
-| Usable battery capacity | Estimated from charging sessions; the `months` attribute is its trend |
-| Battery health | That estimate as a percentage of the nominal capacity, once you set it (see [Configuration](#configuration)); with a monthly trend |
+| Usable battery capacity | Estimated from charging sessions, or else as the vehicle reports it; the `months` attribute is its trend |
+| Battery health | That capacity as a percentage of the nominal capacity, once you set it (see [Configuration](#configuration)); with a monthly trend |
 | Last charge energy, average power, peak power, type | The latest charging session, AC or DC |
 | DC charging share | How much of the energy charged came from DC fast charging |
 
@@ -199,6 +199,15 @@ How they are worked out, and what to keep in mind:
   averaging 6 kW or more are used if there are any: the vehicle reports AC
   power in whole kW, which understates slow charging. Single sessions vary by several kWh, as
   the state of charge is only reported in whole percent; the median is steady.
+* **Gaps in the charging power:** when the power readings of a charge are more
+  than 20 minutes apart, or stop before it ends, its energy is topped up to
+  what the battery level gained, using the capacity. Its average power is that
+  of the part whose power was seen.
+* **Vehicles that report the charging power too rarely** never give such an
+  estimate: the readings may be at most 20 minutes apart, and some vehicles
+  report more than an hour apart. Until there is one, the energy a full battery
+  holds is taken from what the vehicle reports
+  (`energy_contents.maximal_energy_content.physical_value`), if it does.
 * **Charges without a reported charging power** are recognised by the battery
   level rising. Their energy comes from the estimated capacity, and their
   average and peak power are unknown.
