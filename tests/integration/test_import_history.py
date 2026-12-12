@@ -4,10 +4,12 @@ import shutil
 from datetime import UTC, datetime
 
 import pytest
-from homeassistant.components.recorder import Recorder
+from homeassistant.components.recorder import Recorder, get_instance
+from homeassistant.components.recorder.db_schema import StatisticsShortTerm
 from homeassistant.components.recorder.models import StatisticMeanType
 from homeassistant.components.recorder.statistics import (
     async_import_statistics,
+    get_last_short_term_statistics,
     statistics_during_period,
 )
 from homeassistant.exceptions import ServiceValidationError
@@ -146,6 +148,81 @@ async def test_odometer_joins_up_with_existing_statistics(
         (40058, -42),
         (40100, 0),
     ]
+
+
+def _record_odometer(hass, unit, hourly, short_term):
+    """Record odometer statistics the way Home Assistant does itself."""
+    metadata = {
+        "mean_type": StatisticMeanType.NONE,
+        "has_sum": True,
+        "name": None,
+        "source": "recorder",
+        "statistic_id": "sensor.id_4_odometer",
+        "unit_class": "distance",
+        "unit_of_measurement": unit,
+    }
+    async_import_statistics(hass, metadata, hourly)
+    get_instance(hass).async_import_statistics(
+        metadata, short_term, StatisticsShortTerm
+    )
+
+
+async def _short_term_sum(hass):
+    rows = await hass.async_add_executor_job(
+        get_last_short_term_statistics, hass, 1, "sensor.id_4_odometer", False, {"sum"}
+    )
+    return rows["sensor.id_4_odometer"][0]["sum"]
+
+
+async def test_total_does_not_start_below_zero(
+    recorder_mock: Recorder, hass, client, config_entry, export_path
+):
+    """The first hour would otherwise show as one large negative change."""
+    assert await hass.config_entries.async_setup(config_entry.entry_id)
+    await hass.async_block_till_done()
+    row = {"start": TWELVE, "state": 40100, "sum": 0}
+    _record_odometer(hass, "km", [row], [row])
+    await async_wait_recording_done(hass)
+
+    await _import(hass, config_entry)
+
+    expected = [(40030, 0), (40058, 28), (40100, 70)]
+    rows = await _rows(hass, "sensor.id_4_odometer")
+    assert [(r["state"], r["sum"]) for r in rows] == expected
+    # Home Assistant carries on from this one.
+    assert await _short_term_sum(hass) == 70
+
+    # Importing again does not raise it any further.
+    await _import(hass, config_entry)
+    rows = await _rows(hass, "sensor.id_4_odometer")
+    assert [(r["state"], r["sum"]) for r in rows] == expected
+
+
+async def test_total_left_below_zero_is_put_right(
+    recorder_mock: Recorder, hass, client, config_entry, export_path
+):
+    """Importing again repairs what an earlier version left, in its own unit."""
+    assert await hass.config_entries.async_setup(config_entry.entry_id)
+    await hass.async_block_till_done()
+    last = {"start": TWELVE, "state": 24900, "sum": 0}
+    _record_odometer(
+        hass,
+        "mi",
+        [
+            {"start": TEN, "state": 24870, "sum": -30},
+            {"start": ELEVEN, "state": 24890, "sum": -10},
+            last,
+        ],
+        [last],
+    )
+    await async_wait_recording_done(hass)
+
+    response = await _import(hass, config_entry)
+
+    assert response["series"]["odometer"]["hours"] == 0
+    rows = await _rows(hass, "sensor.id_4_odometer", units={"distance": "mi"})
+    assert [r["sum"] for r in rows] == pytest.approx([0, 20, 30])
+    assert await _short_term_sum(hass) == pytest.approx(30)
 
 
 async def test_existing_hours_are_not_overwritten(

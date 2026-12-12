@@ -9,6 +9,9 @@ exists. When it does not, for example because the continuous feed has not
 delivered anything yet, it goes into an external statistic of this
 integration instead, which statistics graph cards can show all the same.
 
+The options flow imports an uploaded export the same way, through
+:func:`async_import_export`.
+
 Only the time before the statistic's first existing hour is filled in, so
 the import never overwrites what Home Assistant recorded itself, and
 running it again with the same export changes nothing.
@@ -17,12 +20,14 @@ running it again with the same export changes nothing.
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable
 from datetime import UTC, datetime
 from functools import partial
 from pathlib import Path
 from typing import Any, cast
 
 import voluptuous as vol
+from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import (
     HomeAssistant,
     ServiceCall,
@@ -87,9 +92,7 @@ async def _async_import_history(
     hass: HomeAssistant, call: ServiceCall
 ) -> ServiceResponse:
     """Import the history in a one-off export into long-term statistics."""
-    if "recorder" not in hass.config.components:
-        raise _error("recorder_not_loaded")
-
+    _check_recorder(hass)
     entry = hass.config_entries.async_get_entry(call.data[ATTR_CONFIG_ENTRY_ID])
     if entry is None or entry.domain != DOMAIN:
         raise _error("entry_not_found")
@@ -108,14 +111,38 @@ async def _async_import_history(
     if problem := await hass.async_add_executor_job(check_path):
         raise _error(problem, path=str(path))
 
+    return cast(
+        ServiceResponse,
+        await async_import_export(hass, entry, partial(read_export_file, path)),
+    )
+
+
+def _check_recorder(hass: HomeAssistant) -> None:
+    if "recorder" not in hass.config.components:
+        raise _error("recorder_not_loaded")
+
+
+async def async_import_export(
+    hass: HomeAssistant, entry: ConfigEntry, read: Callable[[], ExportHistory]
+) -> dict[str, Any]:
+    """Import an export into a vehicle's statistics and calculated figures.
+
+    :param read: Reads the export; called in the executor.
+    :returns: What was imported, as the action's response.
+    :raises ServiceValidationError: If the export cannot be imported.
+    """
+    _check_recorder(hass)
     try:
-        history = await hass.async_add_executor_job(read_export_file, path)
+        history = await hass.async_add_executor_job(read)
     except EudaError as err:
         raise _error("unreadable_export", error=str(err)) from err
 
     vin: str = entry.data[CONF_VIN]
     if history.vin is not None and history.vin != vin:
         raise _error("wrong_vehicle")
+    if not history.readings:
+        # Importing it would replace the figures' history with nothing.
+        raise _error("nothing_to_import")
 
     imported = {
         sensor: await _async_import_series(
@@ -171,19 +198,16 @@ async def _async_import_history(
         "Imported history from an export: %s",
         ", ".join(f"{key} {result['hours']} h" for key, result in imported.items()),
     )
-    return cast(
-        ServiceResponse,
-        {
-            "readings": history.readings,
-            "series": imported,
-            "figures": {
-                "capacity": runtime.summary.capacity,
-                "charging_sessions": tracker.sessions,
-                "from": tracker.first_time.isoformat() if tracker.first_time else None,
-                "to": tracker.last_time.isoformat() if tracker.last_time else None,
-            },
+    return {
+        "readings": history.readings,
+        "series": imported,
+        "figures": {
+            "capacity": runtime.summary.capacity,
+            "charging_sessions": tracker.sessions,
+            "from": tracker.first_time.isoformat() if tracker.first_time else None,
+            "to": tracker.last_time.isoformat() if tracker.last_time else None,
         },
-    )
+    }
 
 
 def _build_history(
@@ -285,6 +309,9 @@ async def _async_import_series(
     first_start = _row_start(first["start"]) if first else None
     todo = [hour for hour in hours if first_start is None or hour.start < first_start]
     if not todo:
+        if total:
+            # An import by an earlier version may have left it below zero.
+            await _async_start_at_zero(hass, statistic_id, source, unit)
         return {"statistic_id": statistic_id, "hours": 0}
 
     statistics: list[dict[str, Any]]
@@ -355,12 +382,75 @@ async def _async_import_series(
         async_import_statistics(hass, cast(Any, metadata), cast(Any, statistics))
     else:
         async_add_external_statistics(hass, cast(Any, metadata), cast(Any, statistics))
+    if total:
+        await _async_start_at_zero(
+            hass, statistic_id, source, unit, (todo[0].start, statistics[0]["sum"])
+        )
     return {
         "statistic_id": statistic_id,
         "hours": len(todo),
         "from": todo[0].start.isoformat(),
         "to": todo[-1].start.isoformat(),
     }
+
+
+async def _async_start_at_zero(
+    hass: HomeAssistant,
+    statistic_id: str,
+    source: str,
+    unit: str | None,
+    imported: tuple[datetime, float] | None = None,
+) -> None:
+    """Raise a running total's statistics so that their first sum is not negative.
+
+    Imported hours count back from the existing ones, to below zero. Home
+    Assistant takes a statistic's very first change from zero, so it would show
+    the whole imported total as one large negative change in the first hour.
+    Raising every row by the same amount leaves all other changes as they are.
+
+    :param imported: The start and sum of the first row just imported, which
+        may not have been written yet.
+    """
+    from homeassistant.components.recorder import get_instance
+    from homeassistant.components.recorder.statistics import (
+        STATISTIC_UNIT_TO_UNIT_CONVERTER,
+        get_last_short_term_statistics,
+        statistics_during_period,
+    )
+
+    recorder = get_instance(hass)
+    # Home Assistant continues a sensor's sum from its short-term statistics,
+    # and from zero without any. Raising the rows would then leave a drop where
+    # it takes over; importing again once there are some puts it right.
+    if source == "recorder" and not await recorder.async_add_executor_job(
+        get_last_short_term_statistics, hass, 1, statistic_id, False, {"sum"}
+    ):
+        return
+
+    stored = STATISTIC_UNIT_TO_UNIT_CONVERTER.get(unit)
+    rows = (
+        await recorder.async_add_executor_job(
+            statistics_during_period,
+            hass,
+            datetime.fromtimestamp(0, UTC),
+            None,
+            {statistic_id},
+            "hour",
+            {stored.UNIT_CLASS: unit} if stored is not None else None,
+            {"sum"},
+        )
+    ).get(statistic_id, [])
+    firsts = [(_row_start(row["start"]), row.get("sum")) for row in rows[:1]]
+    if imported is not None:
+        firsts.append(imported)
+    if not firsts:
+        return
+    start, first_sum = min(firsts, key=lambda first: first[0])
+    if first_sum is not None and first_sum < 0:
+        # Queued behind the import, so it covers the imported rows as well.
+        recorder.async_adjust_statistics(
+            statistic_id, start, -first_sum, cast(str, unit)
+        )
 
 
 def _metadata(

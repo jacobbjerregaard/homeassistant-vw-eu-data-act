@@ -346,6 +346,9 @@ async def test_battery_health_from_the_nominal_capacity(
 
     result = await hass.config_entries.options.async_init(config_entry.entry_id)
     await hass.config_entries.options.async_configure(
+        result["flow_id"], {"next_step_id": "battery"}
+    )
+    await hass.config_entries.options.async_configure(
         result["flow_id"], {"nominal_capacity": 40}
     )
     await hass.async_block_till_done()

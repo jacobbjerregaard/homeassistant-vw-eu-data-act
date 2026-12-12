@@ -56,9 +56,9 @@ integration again for a second vehicle.
 
 ### Nominal battery capacity
 
-Under **Configure** on the integration's card you can enter the battery's
-nominal usable capacity from the vehicle's specification: for example 77 kWh
-for an ID.7 Pro or 86 kWh for an ID.7 Pro S. The VIN does not say which
+Under **Configure** on the integration's card, **Nominal battery capacity**
+is where you enter the battery's nominal usable capacity from the vehicle's
+specification: for example 77 kWh for an ID.7 Pro or 86 kWh for an ID.7 Pro S. The VIN does not say which
 battery a vehicle has; in Denmark, Motorregistret shows the variant.
 
 It is only used for the **Battery health** sensor. Consumption and the other
@@ -131,18 +131,29 @@ redacted) and open an issue with it.
 
 The continuous feed starts when you set it up, but the portal can also
 produce a **one-off export** of everything VW Group's backend holds for your
-vehicle: months of readings. The **Import history** action adds that history
-to Home Assistant's long-term statistics, so statistics graphs and cards
-reach back to before the integration was installed.
+vehicle: months of readings. **Import history** adds that history to
+Home Assistant's long-term statistics, so statistics graphs and cards reach back to before the integration was installed.
 
 1. On the portal, under **Data clusters → Get customised data**, request a
    **one-time** export of your vehicle's data, and download it when it is
    ready. It is a JSON file, or a ZIP holding one, and can be hundreds of
    megabytes.
-2. Put it where Home Assistant may read it: the media folder (for example
-   `/media/export.json`) or the `www` folder in your configuration folder
-   (`www/export.json`).
-3. In **Developer tools → Actions**, run **VW Group EU Data Act: Import
+2. Under **Settings → Devices & services → VW Group EU Data Act**, choose
+   **Configure** for the vehicle, then **Import history**.
+3. Pick the ZIP file as you downloaded it, and submit. Home Assistant deletes
+   its copy after the import.
+
+Home Assistant accepts uploads of up to 100 MB. The ZIP is usually well below
+that, unlike the JSON file in it. If you reach Home Assistant through a reverse
+proxy, the proxy may have a lower limit of its own.
+
+For a larger file, or to import from an automation, there is also an action:
+
+1. Put the file where Home Assistant may read it: the media folder (for
+   example `/media/export.json`) or the `www` folder in your configuration
+   folder (`www/export.json`). Anyone who knows the address of a file in `www`
+   can download it without signing in, so delete it from there afterwards.
+2. In **Developer tools → Actions**, run **VW Group EU Data Act: Import
    history**, pick the vehicle and enter the file's path.
 
 What gets imported:
@@ -161,14 +172,19 @@ What gets imported:
   in the history panel.
 * Only the time **before** a sensor's existing statistics is filled in, so
   nothing Home Assistant recorded itself is overwritten, and running the
-  action again with the same export changes nothing.
+  import again with the same export changes nothing.
+* Running totals (the odometer, energy and charging sessions) are raised so
+  that they start at zero. Versions up to 0.3.4 let them start below it, which
+  showed as a large negative change in the first hour; importing the export
+  again puts that right. The same goes for an import made before Home
+  Assistant has any statistics for the sensor.
 * When a sensor does not exist yet, because the continuous feed has not
   delivered anything, its history goes into a statistic of its own instead,
   `vwg_eu_data_act:<vin>_<sensor>`, which a statistics graph card can show.
 * The file is read a piece at a time, so even a large export needs little
   memory. A 270 MB export takes a few seconds.
 * The export's field names were taken from an ID.7 export. If yours uses
-  others, the action reports that nothing was imported for those sensors;
+  others, the history of those sensors is not imported;
   please open an issue.
 
 ## Calculated figures

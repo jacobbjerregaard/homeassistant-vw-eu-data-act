@@ -170,6 +170,9 @@
     },
     "wrong_vehicle": {
       "message": "The export is for a different vehicle than the selected entry."
+    },
+    "nothing_to_import": {
+      "message": "The file holds none of the readings that can be imported. Use the one-time export from the portal, not a dataset of the continuous feed."
     }
   },
   "services": {
@@ -191,6 +194,13 @@
   "options": {
     "step": {
       "init": {
+        "title": "Configure",
+        "menu_options": {
+          "battery": "Nominal battery capacity",
+          "upload": "Import history"
+        }
+      },
+      "battery": {
         "title": "Battery",
         "description": "The battery's usable capacity from the vehicle's specification, such as 77 kWh for an ID.7 Pro or 86 kWh for an ID.7 Pro S. It is only used for the battery health sensor, which shows the capacity estimated from charging as a percentage of it. Leave it empty to turn battery health off.",
         "data": {
@@ -199,7 +209,31 @@
         "data_description": {
           "nominal_capacity": "In kWh, the usable (net) capacity rather than the gross one."
         }
+      },
+      "upload": {
+        "title": "Import history",
+        "description": "Upload the one-time export of your vehicle's data, as downloaded from the EU Data Act portal. Its history is added to the long-term statistics of the vehicle's sensors, before what Home Assistant has recorded itself. The file is deleted after the import.",
+        "data": {
+          "export": "Export file"
+        },
+        "data_description": {
+          "export": "The ZIP file from the portal, or the JSON file in it, of at most 100 MB."
+        }
+      },
+      "finished": {
+        "title": "History imported",
+        "description": "The calculated figures now include the history from {start} to {end}, with {sessions} charging sessions. Up to {hours} hours were added to the statistics of each sensor. Hours that already had statistics were left as they are."
       }
+    },
+    "progress": {
+      "importing": "Importing the history. A large export can take a minute or more."
+    },
+    "error": {
+      "recorder_not_loaded": "History can only be imported while the recorder is running.",
+      "nothing_to_import": "The file holds none of the readings that can be imported. Use the one-time export from the portal, not a dataset of the continuous feed.",
+      "unreadable_export": "The file could not be read as a one-off export. Upload the ZIP file as downloaded from the portal.",
+      "wrong_vehicle": "The export is for a different vehicle.",
+      "unknown": "The import failed. See the Home Assistant log for details."
     }
   }
 }

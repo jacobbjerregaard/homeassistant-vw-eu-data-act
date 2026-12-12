@@ -9,7 +9,8 @@
   ],
   "config_flow": true,
   "dependencies": [
-    "diagnostics"
+    "diagnostics",
+    "file_upload"
   ],
   "documentation": "https://github.com/jacobbjerregaard/homeassistant-vw-eu-data-act",
   "integration_type": "device",
