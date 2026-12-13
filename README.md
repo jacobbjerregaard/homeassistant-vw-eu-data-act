@@ -228,7 +228,11 @@ How they are worked out, and what to keep in mind:
   level rising. Their energy comes from the estimated capacity, and their
   average and peak power are unknown.
 * **Energy used while parked** leaves out drops while the cable is plugged in,
-  and drops followed by the odometer moving within 15 minutes.
+  and drops followed by the odometer moving within 15 minutes. After a drive,
+  especially in the cold, the battery level often comes back up by a few
+  percent within hours without charging. Such a rise first cancels what was
+  used while parked since the drive; the rest counts as the drive using that
+  much less, so parked use does not go negative.
 * **Consumption** is the net change in state of charge, converted to kWh
   with that capacity, over the distance on the odometer. Weekly and monthly
   consumption includes energy used while parked; the temperature bands only

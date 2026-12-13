@@ -429,6 +429,40 @@ def test_a_drop_while_plugged_in_is_consumption_but_not_parked_use():
     assert tracker.used_kwh == pytest.approx(0.04 * CAPACITY, abs=0.01)
 
 
+def test_the_charge_coming_back_after_a_cold_drive_is_the_drive_s():
+    tracker = VehicleMetrics()
+    charge(tracker, 0, 50, 80)
+    drive(tracker, 600, 80, 60, 1000, 1100, temperature=-5.0)
+    # Parked, warmer: a point lost, then three back with no charging.
+    tracker.add(Observation(at(700), soc=59, temperature=2.0))
+    tracker = VehicleMetrics.from_dict(tracker.to_dict())
+    tracker.add(Observation(at(820), soc=62))
+
+    # The first point back is the one lost while parked; the rest the trip
+    # used less, in the cold it drove in.
+    assert tracker.parked_kwh == pytest.approx(0)
+    assert tracker.months["2026-01"]["parked"] == 0
+    assert tracker.months["2026-01"]["drive"] == 18
+    assert tracker.bands["below_0"]["drive"] == 18
+    assert "0_to_10" not in tracker.bands
+    assert tracker.used_kwh == pytest.approx(0.18 * CAPACITY, abs=0.01)
+
+    # Use while parked after that is parked use again.
+    tracker.add(Observation(at(1400), soc=60))
+    assert tracker.parked_kwh == pytest.approx(0.02 * CAPACITY, abs=0.01)
+
+
+def test_a_rise_after_a_charge_is_not_the_drive_s():
+    tracker = VehicleMetrics()
+    charge(tracker, 0, 50, 80)
+    drive(tracker, 600, 80, 60, 1000, 1100)
+    charge(tracker, 800, 60, 90)
+    tracker.add(Observation(at(1400), soc=91))
+
+    assert tracker.months["2026-01"]["drive"] == 20
+    assert tracker.months["2026-01"]["parked"] == -1
+
+
 def test_slow_and_dc_sessions_only_count_without_better_ones():
     tracker = VehicleMetrics()
     charge(tracker, 0, 50, 80, power=3.0, minutes=480)
@@ -510,7 +544,13 @@ def test_state_stored_by_version_0_3_still_loads():
         tracker.add(Observation(at(minute), charge_power=11.0))
     tracker.add(Observation(at(155), temperature=5.0))  # Settling.
     stored = tracker.to_dict()
-    for key in ("car_charging", "plugged_in", "parked_drops", "rough_estimates"):
+    for key in (
+        "car_charging",
+        "plugged_in",
+        "parked_drops",
+        "rough_estimates",
+        "parked_since",
+    ):
         del stored[key]
     del stored["reported_capacity"]
     for key in ("hours", "dc"):

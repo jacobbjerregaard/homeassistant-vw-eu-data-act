@@ -264,6 +264,11 @@ class VehicleMetrics:
         #: trip late. ``kwh`` is what each added to ``parked_kwh``, or
         #: ``None`` while it waits in ``_pending_parked``.
         self._parked_drops: list[dict[str, Any]] = []
+        #: Charge used while parked since the last trip or charge; whether
+        #: it drove since the last charge, and the outside temperature then.
+        self._parked_since = 0.0
+        self._drove = False
+        self._drive_temperature: float | None = None
 
         #: Running totals at the end of each hour: (charged, used, parked,
         #: sessions), filled only with ``record_hours``.
@@ -376,6 +381,10 @@ class VehicleMetrics:
                 "dc": False,
             }
             previous = None  # Nothing before the session is integrated.
+            # A rise after the charge is the charge settling, not the battery
+            # recovering from a trip.
+            self._parked_since = 0.0
+            self._drove = False
         if session is None:
             return
 
@@ -605,14 +614,38 @@ class VehicleMetrics:
         # state of charge for energy used earlier: consumption, but not use
         # while parked.
         driving = driving or self._plugged_in is True
+        if driving or used > 0:
+            self._book_use(when, used, driving=driving)
+            return
+        # A rise while parked takes back what was used since it parked. Any
+        # more is the battery recovering from the trip before: after driving in
+        # the cold, the state of charge comes back up by a few percent within
+        # hours. The trip used that much less.
+        parked = max(used, -self._parked_since) if self._drove else used
+        if parked:
+            self._book_use(when, parked, driving=False)
+        if used < parked:
+            self._book_use(when, used - parked, driving=True, recovered=True)
+
+    def _book_use(
+        self, when: datetime, used: float, *, driving: bool, recovered: bool = False
+    ) -> None:
+        """Book charge used, or taken back when negative, in percentage points."""
+        if driving:
+            self._parked_since = 0.0
+            if not recovered:
+                self._drove = True
+                self._drive_temperature = self._temperature
+        else:
+            self._parked_since += used
         for bucket in self._buckets(when):
             bucket["drive" if driving else "parked"] += used
-        if driving and (band := _band(self._temperature)) is not None:
+        if driving and (band := _band(self._drive_temperature)) is not None:
             self.bands.setdefault(band, {"km": 0.0, "drive": 0.0})["drive"] += used
 
         capacity = self.capacity
         kwh = None if capacity is None else used / 100 * capacity
-        if not driving and used > 0:
+        if not driving:
             self._parked_drops.append(
                 {
                     "time": when,
@@ -634,6 +667,9 @@ class VehicleMetrics:
     def _rebook_as_driving(self) -> None:
         """Move recent drops booked as parked: the odometer says it drove."""
         drops, self._parked_drops = self._parked_drops, []
+        self._parked_since = 0.0
+        self._drove = True
+        self._drive_temperature = self._temperature
         for drop in drops:
             used = drop["used"]
             for bucket in self._buckets(drop["time"]):
@@ -707,6 +743,7 @@ class VehicleMetrics:
             "last_session_end": _iso(self._last_session_end),
             "car_charging": self._car_charging,
             "plugged_in": self._plugged_in,
+            "parked_since": [self._parked_since, self._drove, self._drive_temperature],
             "parked_drops": [
                 {**drop, "time": drop["time"].isoformat()}
                 for drop in self._parked_drops
@@ -762,6 +799,12 @@ class VehicleMetrics:
         metrics._last_session_end = _from_iso(data.get("last_session_end"))
         metrics._car_charging = data.get("car_charging")
         metrics._plugged_in = data.get("plugged_in")
+        # Absent in state stored by earlier versions.
+        (
+            metrics._parked_since,
+            metrics._drove,
+            metrics._drive_temperature,
+        ) = data.get("parked_since") or [0.0, False, None]
         metrics._parked_drops = [
             {**drop, "time": when}
             for drop in data.get("parked_drops") or []
