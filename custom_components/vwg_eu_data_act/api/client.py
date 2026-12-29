@@ -243,11 +243,7 @@ class EudaClient:
         ) as resp:
             location = resp.headers.get("Location")
             if resp.status not in _REDIRECTS or not location:
-                raise EudaError(
-                    f"Portal did not start sign-in (HTTP {resp.status})",
-                    status=resp.status,
-                    transient=True,
-                )
+                raise _login_failure("Portal did not start sign-in", resp.status)
             # The portal normally wraps the destination in a JavaScript page.
             target = _login_target(BASE_URL, location)
             if urlparse(target).netloc == _PORTAL_HOST:
@@ -507,12 +503,24 @@ def _looks_like_json(body: bytes) -> bool:
     return bool(first) and first in b'{["-0123456789tfn'
 
 
+def _login_failure(message: str, status: int) -> EudaError:
+    """Return a retryable error for a sign-in that failed with an HTTP status.
+
+    A 404 is only named in the message. Signing in happens on the way to
+    another request, whose caller takes a 404 status to mean that the portal
+    has no data yet.
+    """
+    return EudaError(
+        f"{message} (HTTP {status})",
+        status=None if status == 404 else status,
+        transient=True,
+    )
+
+
 def _raise_for_login_status(status: int, step: str) -> None:
     """Raise a retryable error when the identity provider itself is failing."""
     if status >= 500 or status in _TRANSIENT_LOGIN_STATUSES:
-        raise EudaError(
-            f"Identity provider failed at the {step} (HTTP {status})", status=status
-        )
+        raise _login_failure(f"Identity provider failed at the {step}", status)
 
 
 def _check_landing(landing: str, html: str, status: int) -> None:

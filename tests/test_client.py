@@ -315,6 +315,23 @@ async def test_listing_before_first_delivery_is_empty():
     assert await make_client(session).list_datasets(VIN, "req-1") == []
 
 
+@pytest.mark.parametrize("step", [START, "oidc/v1/authorize", "login/authenticate"])
+@pytest.mark.parametrize("call", ["list_datasets", "get_request_identifier"])
+async def test_sign_in_404_is_not_mistaken_for_no_data(step, call):
+    session = logged_in_session()
+    session.routes[step] = [FakeResponse(status=404, url=SIGNIN_URL)]
+    session.add("/list", json_response([]))
+    session.add("metadata/partial", json_response({"Identifier": "req-1"}))
+    session.add(f"{BASE_URL}/", FakeResponse())
+    client = make_client(session)
+    args = (VIN, "req-1") if call == "list_datasets" else (VIN,)
+    with pytest.raises(EudaError, match="HTTP 404") as info:
+        await getattr(client, call)(*args)
+    assert not isinstance(info.value, EudaNoDataError)
+    assert info.value.status is None
+    assert info.value.is_transient
+
+
 async def test_listing_server_error_is_raised():
     session = logged_in_session()
     session.add("/list", FakeResponse(status=500))
