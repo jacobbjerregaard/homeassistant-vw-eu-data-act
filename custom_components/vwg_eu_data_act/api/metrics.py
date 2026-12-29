@@ -463,7 +463,9 @@ class VehicleMetrics:
             "end": session["last"].isoformat(),
             "energy": round(session["kwh"], 2),
             # Over the time the power was seen, so without what was topped up.
-            "average_power": round(measured / hours, 1)
+            # At most the peak: the energy includes the ramp down to the reading
+            # after the last one above zero, the duration does not.
+            "average_power": round(min(measured / hours, session["peak"]), 1)
             if hours > 0 and measured > 0
             else None,
             "peak_power": round(session["peak"], 1),

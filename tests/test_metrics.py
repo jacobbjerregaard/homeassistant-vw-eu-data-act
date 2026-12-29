@@ -53,7 +53,8 @@ def test_capacity_from_a_charging_session():
     assert tracker.own_capacity == pytest.approx(CAPACITY, abs=0.05)
     session = tracker.last_session
     assert session["energy"] == pytest.approx(KWH, abs=0.005)
-    assert session["average_power"] == pytest.approx(11.2, abs=0.05)
+    # Not above the peak, though the ramp down adds energy after the last reading.
+    assert session["average_power"] == 11.0
     assert (session["type"], session["soc_start"], session["soc_end"]) == (
         "AC",
         50,
