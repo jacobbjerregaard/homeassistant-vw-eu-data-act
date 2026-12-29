@@ -43,6 +43,7 @@ from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from homeassistant.helpers.typing import StateType
 from homeassistant.util import dt as dt_util
 
+from .api.charging_profile import active_profile_target
 from .api.dataset import DataPoint
 from .api.dictionary import DictionaryEntry
 from .coordinator import EudaConfigEntry, EudaCoordinator, VehicleData
@@ -79,7 +80,7 @@ async def async_setup_entry(
             return
         dataset = coordinator.data.dataset
         new: list[SensorEntity] = [
-            EudaSensor(coordinator, description)
+            _SENSOR_CLASSES.get(description.key, EudaSensor)(coordinator, description)
             for description in SENSORS
             if description.key not in added and find_field(description, dataset)
         ]
@@ -138,6 +139,27 @@ class EudaSensor(EudaEntity, SensorEntity):
     def _handle_coordinator_update(self) -> None:
         self._update_state()
         super()._handle_coordinator_update()
+
+
+class EudaTargetSensor(EudaSensor):
+    """The charge limit: the active charging profile's, or the vehicle's own."""
+
+    def _update_state(self) -> None:
+        """Prefer the active profile's limit, when it is known which it is."""
+        super()._update_state()
+        metrics = self.coordinator.metrics
+        target = active_profile_target(
+            self.coordinator.data.dataset,
+            metrics.active_profile if metrics is not None else None,
+        )
+        if target is not None:
+            self._attr_native_value = target
+
+
+#: Curated sensors that need more than their fields, by description key.
+_SENSOR_CLASSES: dict[str, type[EudaSensor]] = {
+    "target_battery_level": EudaTargetSensor,
+}
 
 
 class EudaTimestampSensor(EudaEntity, SensorEntity):

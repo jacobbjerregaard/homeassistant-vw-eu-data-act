@@ -113,6 +113,13 @@ platforms; each sensor reads whichever one the vehicle sends.
 | Last reported *(diagnostic)* | newest `car_captured_time` or `timestampUtc` | |
 | Dataset delivered *(diagnostic)* | when the portal created the dataset | |
 
+**Target battery level** follows the charging profile in use, if that has a
+charge limit of its own. The portal delivers the profiles' limits but not which
+profile is active, so the integration works it out from how the car charges.
+Until a charge has shown which it is, the sensor has the car's own limit, unless
+all profiles have the same one. The car's own limit is also in the
+`settings.target_soc` sensor, one of those described below.
+
 ### Every other data point
 
 Every data point in a dataset also gets a sensor of its own, **disabled by
