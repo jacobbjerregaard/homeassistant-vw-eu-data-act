@@ -4,6 +4,8 @@ import io
 import json
 import zipfile
 from dataclasses import dataclass, field
+from http.cookies import SimpleCookie
+from urllib.parse import urlencode
 
 import aiohttp
 import pytest
@@ -36,6 +38,8 @@ class FakeResponse:
     status: int = 200
     body: bytes | str = b""
     url: str = BASE_URL
+    headers: dict = field(default_factory=dict)
+    cookies: SimpleCookie = field(default_factory=SimpleCookie)
 
     async def __aenter__(self):  # noqa: D105
         return self
@@ -60,6 +64,16 @@ class FakeSession:
 
     routes: dict[str, list] = field(default_factory=dict)
     calls: list[tuple[str, str, dict]] = field(default_factory=list)
+
+    def __post_init__(self):
+        """Default to a direct redirect to the original identity provider."""
+        self.add(
+            "/services/redirect/authentication",
+            FakeResponse(
+                status=302,
+                headers={"Location": "https://identity.vwgroup.io/oidc/v1/authorize"},
+            ),
+        )
 
     def add(self, key, *responses):
         self.routes.setdefault(key, []).extend(responses)
@@ -88,7 +102,10 @@ def logged_in_session(landing=f"{BASE_URL}/de/en/home.html"):
         "login/identifier",
         FakeResponse(body=PASSWORD_PAGE, url=f"{SIGNIN_URL}/authenticate?relayState=r"),
     )
-    session.add("login/authenticate", FakeResponse(url=landing))
+    session.add(
+        "login/authenticate",
+        FakeResponse(url=landing, cookies=SimpleCookie("access_token=example")),
+    )
     return session
 
 
@@ -118,10 +135,96 @@ async def test_login_posts_credentials_and_lands_on_portal():
     assert posts[1][2]["data"]["hmac"] == "hmac-2"
 
 
-def test_authorize_url_carries_brand():
-    url = make_client(FakeSession()).authorize_url()
-    assert "client_id=3ea88bf9" in url
-    assert "state=de__en__SKODA" in url
+START = "/services/redirect/authentication"
+GROUP = "https://group.identity.vwgroup.io"
+CALLBACK = f"{BASE_URL}/services/callbacklogin"
+
+
+@pytest.mark.parametrize("brand", BRANDS.values())
+async def test_portal_starts_login_for_brand(brand):
+    session = _auth0_session(url=f"{GROUP}/u/login?state=test")
+    authorize = f"{GROUP}/authorize?nonce=example&state=a%2Bb"
+    wrapper = "/content/euda/de/en/redirect.html?" + urlencode({"redirect": authorize})
+    session.routes[START] = [FakeResponse(302, headers={"Location": wrapper})]
+    session.add(
+        "/authorize?",
+        FakeResponse(302, url=authorize, headers={"Location": "/u/login?state=test"}),
+    )
+    session.routes["/u/login"] = [
+        FakeResponse(body=AUTH0_PAGE, url=f"{GROUP}/u/login?state=test"),
+        FakeResponse(302, url=f"{GROUP}/u/login", headers={"Location": CALLBACK}),
+    ]
+    session.routes[f"{BASE_URL}/"] = [
+        FakeResponse(),
+        FakeResponse(302, url=CALLBACK, cookies=SimpleCookie("access_token=example")),
+    ]
+    client = EudaClient(session, brand, "owner@example.com", "secret")
+    await client.login()
+    _, url, options = session.calls[1]
+    assert url == f"{BASE_URL}{START}?brand={brand.state}&method=login"
+    assert options["headers"]["Referer"] == f"{BASE_URL}/de/en/login.html"
+    assert session.calls[2][1] == authorize
+    assert all(not call[2]["allow_redirects"] for call in session.calls[1:])
+    assert _posts(session)[0][1].startswith(GROUP)
+    assert session.calls[-1][0:2] == ("GET", CALLBACK)
+    assert session.calls[-1][2]["data"] is None
+
+
+@pytest.mark.parametrize(
+    "location",
+    [
+        "",
+        "http://identity.vwgroup.io/authorize",
+        "https://group.identity.vwgroup.io.evil.example",
+        "https://evil.example/?redirect=https://identity.vwgroup.io",
+        "/redirect?redirect=https://evil.example/?state=private",
+        "/redirect?redirect=https://identity.vwgroup.io&redirect=https://evil.example",
+        "https://user@identity.vwgroup.io",
+        "https://identity.vwgroup.io:8443",
+    ],
+)
+async def test_untrusted_login_start(location):
+    session = logged_in_session()
+    session.add(f"{BASE_URL}/", FakeResponse())
+    session.routes[START] = [FakeResponse(302, headers={"Location": location})]
+    with pytest.raises(EudaError) as err:
+        await make_client(session).login()
+    assert "private" not in str(err.value)
+    assert len(session.calls) == 2
+
+
+@pytest.mark.parametrize("url,status", [(CALLBACK, 302), (f"{BASE_URL}/home", 200)])
+async def test_missing_session_is_retryable(url, status):
+    session = _session_landing_on(url, status=status)
+    with pytest.raises(EudaError) as err:
+        await make_client(session).login()
+    assert err.value.is_transient
+    assert not isinstance(err.value, EudaAuthError)
+
+
+async def test_login_start_rate_limit():
+    session = logged_in_session()
+    session.add(f"{BASE_URL}/", FakeResponse())
+    session.routes[START] = [FakeResponse(429)]
+    with pytest.raises(EudaError) as err:
+        await make_client(session).login()
+    assert err.value.status == 429 and err.value.is_transient
+    assert not _posts(session)
+
+
+async def test_password_redirect_cannot_forward_credentials():
+    session = _auth0_session(
+        FakeResponse(
+            307,
+            url=AUTH0_URL,
+            headers={"Location": "https://evil.example/?state=private"},
+        )
+    )
+    with pytest.raises(EudaError, match="Unexpected") as err:
+        await _seat_client(session).login()
+    assert "private" not in str(err.value)
+    assert len(_posts(session)) == 1
+    assert all("evil.example" not in call[1] for call in session.calls)
 
 
 async def test_wrong_password_raises_auth_error():
@@ -265,7 +368,9 @@ async def test_changed_signin_page_is_not_an_auth_error():
 
 async def test_missing_password_form():
     session = logged_in_session()
-    session.routes["login/identifier"] = [FakeResponse(body="<html></html>")]
+    session.routes["login/identifier"] = [
+        FakeResponse(body="<html></html>", url=SIGNIN_URL)
+    ]
     session.add(f"{BASE_URL}/", FakeResponse())
     with pytest.raises(EudaError) as info:
         await make_client(session).login()
@@ -274,7 +379,8 @@ async def test_missing_password_form():
     session = logged_in_session()
     session.routes["login/identifier"] = [
         FakeResponse(
-            body='<script>templateModel: {"error": "account.unknown"}</script>'
+            url=SIGNIN_URL,
+            body='<script>templateModel: {"error": "account.unknown"}</script>',
         )
     ]
     session.add(f"{BASE_URL}/", FakeResponse())
@@ -438,7 +544,7 @@ async def test_download_that_is_not_a_zip_signs_in_again():
     session = logged_in_session()
     session.add(
         "/download",
-        FakeResponse(body="<html></html>"),
+        FakeResponse(body="<html></html>", url=SIGNIN_URL),
         FakeResponse(body=zipped({"vin": VIN, "Data": []})),
     )
     session.add(f"{BASE_URL}/", FakeResponse())
@@ -468,7 +574,15 @@ HOME_URL = f"{BASE_URL}/de/en/home.html"
 def _auth0_session(*answers, page=AUTH0_PAGE, url=AUTH0_URL):
     session = FakeSession()
     session.add("oidc/v1/authorize", FakeResponse(body=page, url=url))
-    session.add("/u/login", *(answers or [FakeResponse(url=HOME_URL)]))
+    session.add(
+        "/u/login",
+        *(
+            answers
+            or [
+                FakeResponse(url=HOME_URL, cookies=SimpleCookie("access_token=example"))
+            ]
+        ),
+    )
     session.add(f"{BASE_URL}/", FakeResponse())
     return session
 
@@ -500,7 +614,7 @@ async def test_auth0_with_a_separate_password_step():
             body=AUTH0_PASSWORD_PAGE,
             url="https://identity.vwgroup.io/u/login/password?state=state-1",
         ),
-        FakeResponse(url=HOME_URL),
+        FakeResponse(url=HOME_URL, cookies=SimpleCookie("access_token=example")),
         page=AUTH0_EMAIL_PAGE,
         url="https://identity.vwgroup.io/u/login/identifier?state=state-1",
     )

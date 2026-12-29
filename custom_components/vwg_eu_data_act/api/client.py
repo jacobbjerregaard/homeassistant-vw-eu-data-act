@@ -14,9 +14,11 @@ import json
 import logging
 import uuid
 import zipfile
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import Any
-from urllib.parse import urlencode, urljoin, urlparse
+from urllib.parse import parse_qs, urlencode, urljoin, urlparse
 
 import aiohttp
 
@@ -42,8 +44,9 @@ _LOGGER = logging.getLogger(__name__)
 #: 301, and maps ``/proxy_api/...`` paths to pages that do not exist, so it
 #: cannot be used even by following its redirects.
 BASE_URL = "https://eu-data-act.vwgroup-datahub.com"
-IDENTITY_HOST = "identity.vwgroup.io"
-IDENTITY_AUTHORIZE_URL = f"https://{IDENTITY_HOST}/oidc/v1/authorize"
+IDENTITY_HOSTS = frozenset({"identity.vwgroup.io", "group.identity.vwgroup.io"})
+_PORTAL_HOST = urlparse(BASE_URL).netloc
+_REDIRECTS = {301, 302, 303, 307, 308}
 
 _VEHICLES_PATH = "/proxy_api/consent/me/vehicles"
 _RELATION_PATH = "/proxy_api/vum/v2/users/me/relations/{vin}"
@@ -108,13 +111,14 @@ class EudaClient:
 
     async def login(self) -> None:
         """Sign in and leave the portal's session cookies in the jar."""
+        self._logged_in = False
         try:
             await self._login()
         except aiohttp.ClientError as err:
             raise EudaError(
                 f"Network error while signing in: {type(err).__name__}",
                 transient=True,
-            ) from err
+            ) from None
         except TimeoutError as err:
             raise EudaError("Timed out while signing in", transient=True) from err
         self._logged_in = True
@@ -128,9 +132,8 @@ class EudaClient:
         except (aiohttp.ClientError, TimeoutError):
             _LOGGER.debug("Priming request failed; continuing", exc_info=True)
 
-        # The portal's own "start login" servlet fails for non-browser
-        # clients, so the authorize request is built here instead.
-        async with self._get(self.authorize_url()) as resp:
+        authorize = await self._start_login()
+        async with self._login_response(authorize) as resp:
             signin_url = str(resp.url)
             signin_html = await resp.text()
             signin_status = resp.status
@@ -152,7 +155,7 @@ class EudaClient:
                 f"(fields: {sorted(form.fields)})"
             )
         form.fields["email"] = self._email
-        async with self._post(
+        async with self._login_response(
             urljoin(signin_url, form.action or ""), form, referer=signin_url
         ) as resp:
             password_url = str(resp.url)
@@ -173,7 +176,7 @@ class EudaClient:
             if form.action
             else password_url.split("?", 1)[0]
         )
-        async with self._post(target, form, referer=password_url) as resp:
+        async with self._login_response(target, form, referer=password_url) as resp:
             landing = str(resp.url)
             landing_html = await resp.text()
             status = resp.status
@@ -183,9 +186,8 @@ class EudaClient:
     async def _universal_login(self, page: _Page) -> _Page:
         """Sign in on the identity provider's Auth0 pages (``/u/login``).
 
-        SEAT's and CUPRA's client is sent there. The e-mail and password are
-        asked for on one page, or on two in a row; each form posts back to its
-        own URL.
+        The e-mail and password are asked for on one page or two in a row.
+        Each form posts back to its own URL.
 
         :returns: The page the sign-in ended on.
         """
@@ -214,7 +216,7 @@ class EudaClient:
             # The value of the form's submit button.
             form.fields["action"] = "default"
             target = urljoin(page.url, form.action) if form.action else page.url
-            async with self._post(target, form, referer=page.url) as resp:
+            async with self._login_response(target, form, referer=page.url) as resp:
                 page = _Page(str(resp.url), await resp.text(), resp.status)
             _raise_for_login_status(
                 page.status, "password step" if asks_for_password else "e-mail step"
@@ -227,18 +229,36 @@ class EudaClient:
             f"Sign-in did not complete after {_UNIVERSAL_LOGIN_STEPS} forms"
         )
 
-    def authorize_url(self) -> str:
-        """Return the OIDC authorize URL for this client's brand."""
-        params = {
-            "client_id": self._brand.client_id,
-            "response_type": "code",
-            "scope": "openid cars profile",
-            # country__language__brand, echoed back to the portal callback.
-            "state": f"de__en__{self._brand.state}",
-            "redirect_uri": f"{BASE_URL}/login",
-            "prompt": "login",
-        }
-        return f"{IDENTITY_AUTHORIZE_URL}?{urlencode(params)}"
+    async def _start_login(self) -> str:
+        """Let the portal pair its login_nonce cookie with the OIDC request."""
+        query = urlencode({"brand": self._brand.state, "method": "login"})
+        async with self._session.get(
+            f"{BASE_URL}/services/redirect/authentication?{query}",
+            headers={
+                "User-Agent": USER_AGENT,
+                "Referer": f"{BASE_URL}/de/en/login.html",
+            },
+            allow_redirects=False,
+            timeout=_TIMEOUT,
+        ) as resp:
+            location = resp.headers.get("Location")
+            if resp.status not in _REDIRECTS or not location:
+                raise EudaError(
+                    f"Portal did not start sign-in (HTTP {resp.status})",
+                    status=resp.status,
+                    transient=True,
+                )
+            # The portal normally wraps the destination in a JavaScript page.
+            target = _login_target(BASE_URL, location)
+            if urlparse(target).netloc == _PORTAL_HOST:
+                urls = parse_qs(urlparse(target).query, keep_blank_values=True)
+                redirects = urls.get("redirect", [])
+                if len(redirects) != 1:
+                    raise EudaError("Missing or ambiguous sign-in redirect")
+                target = _login_target(BASE_URL, redirects[0])
+            if urlparse(target).netloc not in IDENTITY_HOSTS:
+                raise EudaError("Unexpected sign-in destination")
+            return target
 
     # -- portal endpoints --------------------------------------------------
 
@@ -335,20 +355,44 @@ class EudaClient:
             url, headers={"User-Agent": USER_AGENT, **(headers or {})}, timeout=_TIMEOUT
         )
 
-    def _post(self, url: str, form: LoginForm, *, referer: str) -> Any:
-        # The form's target comes from the page, so check where the
-        # credentials are about to go, and that they go encrypted.
-        target = urlparse(url)
-        if target.scheme != "https" or target.hostname != IDENTITY_HOST:
-            raise EudaError(
-                f"Refusing to send credentials to {target.scheme}://{target.hostname}"
-            )
-        return self._session.post(
-            url,
-            data=form.fields,
-            headers={"User-Agent": USER_AGENT, "Referer": referer},
-            timeout=_TIMEOUT,
-        )
+    @asynccontextmanager
+    async def _login_response(
+        self, url: str, form: LoginForm | None = None, *, referer: str = ""
+    ) -> AsyncIterator[aiohttp.ClientResponse]:
+        """Check each hop and never replay a credential POST on a redirect."""
+        headers = {"User-Agent": USER_AGENT}
+        if form is not None:
+            target = urlparse(url)
+            if target.scheme != "https" or target.netloc not in IDENTITY_HOSTS:
+                raise EudaError(f"Refusing to send credentials to {target.hostname}")
+            headers["Referer"] = referer
+        for _ in range(20):
+            request = self._session.post if form else self._session.get
+            async with request(
+                url,
+                data=form.fields if form else None,
+                headers=headers,
+                timeout=_TIMEOUT,
+                allow_redirects=False,
+            ) as resp:
+                reached = urlparse(str(resp.url))
+                portal = reached.netloc == _PORTAL_HOST
+                callback = portal and reached.path == "/services/callbacklogin"
+                if callback or resp.status not in _REDIRECTS:
+                    # Stop at the callback, before the localized home page.
+                    # A stale cookie in the jar does not prove sign-in succeeded.
+                    if portal and resp.status < 400:
+                        cookie = resp.cookies.get("access_token")
+                        if not cookie or not cookie.value:
+                            raise EudaError(
+                                "Portal did not establish a session", transient=True
+                            )
+                    yield resp
+                    return
+                url = _login_target(str(resp.url), resp.headers.get("Location", ""))
+                form = None
+                headers = {"User-Agent": USER_AGENT}
+        raise EudaError("Too many sign-in redirects", transient=True)
 
     async def _request_bytes(
         self,
@@ -381,7 +425,7 @@ class EudaClient:
                     self._logged_in = False
                     await self.login()
                     continue
-                if urlparse(url_reached).hostname == IDENTITY_HOST:
+                if urlparse(url_reached).netloc in IDENTITY_HOSTS:
                     raise EudaError(
                         f"{what} was sent to the sign-in page, even after "
                         "signing in again",
@@ -412,12 +456,28 @@ class EudaClient:
             raise EudaError(f"{what} did not return JSON", transient=True) from err
 
 
+def _login_target(base: str, location: str) -> str:
+    """Resolve a sign-in redirect without exposing its query on failure."""
+    try:
+        url = urljoin(base, location)
+        parsed = urlparse(url)
+    except ValueError:
+        raise EudaError("Invalid sign-in redirect") from None
+    if (
+        not location
+        or parsed.scheme != "https"
+        or parsed.netloc not in IDENTITY_HOSTS | {_PORTAL_HOST}
+    ):
+        raise EudaError("Unexpected sign-in redirect")
+    return url
+
+
 def is_universal_login(url: str) -> bool:
     """Whether a URL is one of the identity provider's Auth0 sign-in pages."""
     parsed = urlparse(url)
     return (
         parsed.scheme == "https"
-        and parsed.hostname == IDENTITY_HOST
+        and parsed.netloc in IDENTITY_HOSTS
         and parsed.path.startswith("/u/login")
     )
 
@@ -432,7 +492,7 @@ def _sign_of_expired_session(
     """
     if status in (401, 403):
         return f"answered HTTP {status}"
-    if urlparse(url).hostname == IDENTITY_HOST:
+    if urlparse(url).netloc in IDENTITY_HOSTS:
         return "was redirected to the identity provider"
     if not 200 <= status < 300 or _looks_like_json(body):
         return None
@@ -466,12 +526,12 @@ def _check_landing(landing: str, html: str, status: int) -> None:
     # Never include the query in a message: it can hold one-time tokens.
     where = f"{url.hostname}{url.path}"
 
-    if url.hostname == urlparse(BASE_URL).hostname and status < 400:
+    if url.scheme == "https" and url.netloc == _PORTAL_HOST and status < 400:
         return  # Back on the portal: signed in.
 
     if error := login_error(html):
         raise EudaAuthError(f"Sign-in rejected: {error}")
-    if url.hostname == IDENTITY_HOST:
+    if url.netloc in IDENTITY_HOSTS:
         if any(marker in url.path.lower() for marker in _ACTION_REQUIRED_MARKERS):
             raise EudaActionRequiredError(
                 "The identity provider wants something confirmed before "
