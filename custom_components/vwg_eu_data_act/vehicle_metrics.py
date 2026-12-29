@@ -21,6 +21,7 @@ from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.storage import Store
 from homeassistant.util import dt as dt_util
 
+from .api.charging_profile import charge_type, find_active_profile
 from .api.dataset import Dataset, DatasetFile
 from .api.metrics import (
     Observation,
@@ -80,20 +81,12 @@ def observation_from(file: DatasetFile, dataset: Dataset) -> Observation | None:
         return value if isinstance(value, str) else None
 
     charging_state = read_text("charging_state")
-    charge_type = None
-    for name in ("charging_state_report.charge_type", "charge_type"):
-        raw = dataset.value(name)
-        if isinstance(raw, str):
-            text = raw.upper()
-            charge_type = "DC" if "DC" in text else "AC" if "AC" in text else None
-            break
-
     observation = Observation(
         time=when,
         soc=read("battery_level"),
         odometer=read("odometer"),
         charge_power=read("charging_power"),
-        charge_type=charge_type,
+        charge_type=charge_type(dataset),
         temperature=read("outside_temperature"),
         charging=is_charging(charging_state),
         plugged_in=is_plugged_in(read_text("plug_state"), charging_state),
@@ -124,6 +117,9 @@ class MetricsRuntime:
         self.summary: Summary = summarize(self.live)
         #: The battery's nominal usable capacity, from the entry's options.
         self.nominal_capacity: float | None = None
+        #: The charging profile in use, as the key of its charge limit, once a
+        #: charge has shown which it is.
+        self.active_profile: str | None = None
 
     @property
     def _tz(self):  # noqa: ANN202 - a tzinfo
@@ -135,6 +131,7 @@ class MetricsRuntime:
     async def async_load(self) -> None:
         """Restore the trackers stored by an earlier run."""
         data = await self._store.async_load() or {}
+        self.active_profile = data.get("active_profile")
         if history := data.get("history"):
             self.history = VehicleMetrics.from_dict(history, self._tz)
         if live := data.get("live"):
@@ -159,6 +156,7 @@ class MetricsRuntime:
         return {
             "history": self.history.to_dict() if self.history is not None else None,
             "live": self.live.to_dict(),
+            "active_profile": self.active_profile,
         }
 
     @callback
@@ -171,6 +169,22 @@ class MetricsRuntime:
                 added = True
         if added:
             self._refresh()
+            self._save()
+
+    @callback
+    def update_active_profile(self, state: Dataset, latest: Dataset) -> None:
+        """Look for the charging profile in use in a newly delivered dataset.
+
+        ``state`` is every dataset so far merged, ``latest`` included.
+        """
+        found = find_active_profile(
+            state,
+            latest,
+            self.active_profile,
+            full_energy(state) or self.summary.capacity or self.nominal_capacity,
+        )
+        if found != self.active_profile:
+            self.active_profile = found
             self._save()
 
     def health(self, capacity: float | None) -> float | None:

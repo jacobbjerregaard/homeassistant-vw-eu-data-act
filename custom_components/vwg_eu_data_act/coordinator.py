@@ -216,6 +216,8 @@ class EudaCoordinator(DataUpdateCoordinator[VehicleData]):
             # A retried file can be older than one merged before it.
             if newest is None or _created(file) > _created(newest):
                 newest = file
+                if self.metrics is not None:
+                    self.metrics.update_active_profile(dataset, received)
             self.received.append((file, received))
 
         if dataset is None or newest is None:
